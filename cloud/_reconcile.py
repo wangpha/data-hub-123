@@ -64,6 +64,17 @@ def independent_scan_dahkg(
     for sort_type in (1, 3):
         ids: dict[int, dict] = {}
         streak = 0
+        # ⚠ 2026-11-30 根因修复（**跨期边界导致 merge 防线1 扫 0 帖 → 整轮超时**）：
+        #   原逻辑：连续 empty_streak_stop 页没命中就停。
+        #   缺陷：采集跨越换期点（21:35）后，源站第 1 页起全是**新期**帖子，
+        #        前几页必然不命中 → streak 迅速到 3 → 第 3 页就停 → 0 帖。
+        #        而本期帖子在更后面（实测 334 期在 335 期之后，第 5 页才开始）。
+        #        后果：merge 把全部 1091 帖判为「待求证」→ 逐个 probe（每个 20-120s）
+        #              → 25 分钟 timeout 被取消 → 整轮失败。
+        #   修法：必须**先命中过本期**（ever_hit）才允许按连续空页停止；
+        #        从未命中过就继续翻（跨过新期区域），直到命中或达 max_pages。
+        #        这不放宽任何判定标准：漏帖对账仍用完整 unionIds。
+        ever_hit = False
         pages = 0
         t0 = time.time()
         for page in range(1, max_pages + 1):
@@ -108,8 +119,10 @@ def independent_scan_dahkg(
                         "nicePoint": int(row.get("nicePoint") or 0),
                         "isCurrPeriods": row.get("isCurrPeriods"),
                     }
+            if hit:
+                ever_hit = True
             streak = 0 if hit else streak + 1
-            if streak >= empty_streak_stop:
+            if streak >= empty_streak_stop and ever_hit:
                 say(f"[独立扫描] sortType={sort_type} 连续 {streak} 页无本期帖子，停止于第 {page} 页")
                 break
         per_sort[f"sortType{sort_type}"] = {
@@ -343,6 +356,17 @@ def independent_scan_tuku(
         """扫一个排序的全部页；局部累加，末尾在锁内合并。"""
         t0 = time.time()
         streak = 0
+        # ⚠ 2026-11-30 根因修复（**跨期边界导致 merge 防线1 扫 0 帖 → 整轮超时**）：
+        #   原逻辑：连续 empty_streak_stop 页没命中就停。
+        #   缺陷：采集跨越换期点（21:35）后，源站第 1 页起全是**新期**帖子，
+        #        前几页必然不命中 → streak 迅速到 3 → 第 3 页就停 → 0 帖。
+        #        而本期帖子在更后面（实测 334 期在 335 期之后，第 5 页才开始）。
+        #        后果：merge 把全部 1091 帖判为「待求证」→ 逐个 probe（每个 20-120s）
+        #              → 25 分钟 timeout 被取消 → 整轮失败。
+        #   修法：必须**先命中过本期**（ever_hit）才允许按连续空页停止；
+        #        从未命中过就继续翻（跨过新期区域），直到命中或达 max_pages。
+        #        这不放宽任何判定标准：漏帖对账仍用完整 unionIds。
+        ever_hit = False
         pages = 0
         local_ids: dict[int, dict] = {}
         local_late: dict[int, float] = {}
@@ -409,8 +433,10 @@ def independent_scan_tuku(
                         "thumbUpCount": int(raw.get("thumbUpCount") or 0),
                     },
                 )
+            if hit:
+                ever_hit = True
             streak = 0 if hit else streak + 1
-            if streak >= empty_streak_stop:
+            if streak >= empty_streak_stop and ever_hit:
                 break
         with _lock:
             for k, v in local_ids.items():
@@ -479,6 +505,17 @@ def independent_scan_aocai(
     for paixu in (1, 2):
         t0 = time.time()
         streak = 0
+        # ⚠ 2026-11-30 根因修复（**跨期边界导致 merge 防线1 扫 0 帖 → 整轮超时**）：
+        #   原逻辑：连续 empty_streak_stop 页没命中就停。
+        #   缺陷：采集跨越换期点（21:35）后，源站第 1 页起全是**新期**帖子，
+        #        前几页必然不命中 → streak 迅速到 3 → 第 3 页就停 → 0 帖。
+        #        而本期帖子在更后面（实测 334 期在 335 期之后，第 5 页才开始）。
+        #        后果：merge 把全部 1091 帖判为「待求证」→ 逐个 probe（每个 20-120s）
+        #              → 25 分钟 timeout 被取消 → 整轮失败。
+        #   修法：必须**先命中过本期**（ever_hit）才允许按连续空页停止；
+        #        从未命中过就继续翻（跨过新期区域），直到命中或达 max_pages。
+        #        这不放宽任何判定标准：漏帖对账仍用完整 unionIds。
+        ever_hit = False
         pages = 0
         step = int(forum_mod.PAGE_SIZE)
         for index in range(max_pages):
@@ -521,8 +558,10 @@ def independent_scan_aocai(
                         "huifushu": int(forum_mod.as_int(raw.get("huifushu")) or 0),
                     },
                 )
+            if hit:
+                ever_hit = True
             streak = 0 if hit else streak + 1
-            if streak >= empty_streak_stop:
+            if streak >= empty_streak_stop and ever_hit:
                 break
         per_sort[f"paixu{paixu}"] = {"pages": pages, "elapsed": round(time.time() - t0, 2)}
         say(f"[独立扫描/aocai] paixu={paixu}: {pages} 页，累计本期 {len(ids)} 帖")
