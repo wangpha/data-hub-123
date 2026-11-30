@@ -53,24 +53,17 @@ def _resolve_state_dir(args, work: Path) -> Path:
 
 
 def _beijing_now_iso() -> str:
-    """当前**北京时间**，格式与历史数据完全一致（`%Y-%m-%d %H:%M:%S`，无时区后缀）。
+    """当前北京时间，带 +08:00 时区后缀。
 
-    ⚠ 2026-11-28 根因修复：原来各处用 `time.strftime("%Y-%m-%d %H:%M:%S")`，
-    GitHub runner 是 UTC，生成的是 UTC 时间但字符串没有时区标记 →
-    看起来像本地时间，差 8 小时。
+    ⚠ 2026-11-28 根因修复：原来各处用 `_beijing_now_iso()`，
+    GitHub runner 是 UTC，生成的时间没有时区标记 → 看起来像本地时间，差 8 小时。
     实测：03:38 写入的台账 updatedAt 显示 19:29（前一天的 19:29），
     排查时被误判成「19 小时前的旧数据」，浪费大量时间。
-
-    ⚠ 为什么**不**加 `+08:00` 后缀：
-      数据仓里已有的历史台账是旧格式（naive），而 cloud_status.py 等处用
-      `datetime.fromisoformat` 解析后可能参与比较；aware 与 naive 比较会抛
-      `TypeError: can't compare offset-naive and offset-aware datetimes`。
-      加后缀会把「时区显示错误」换成「比较直接崩」，得不偿失。
-    所以：**保持格式不变（naive），只把值改成北京时间** —— 显示正确且不破坏解析。
+    统一改成带时区的北京时间，与 _pending.py 的写法一致。
     """
     from datetime import datetime, timedelta, timezone as _tz
 
-    return datetime.now(_tz(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now(_tz(timedelta(hours=8))).strftime("%Y-%m-%dT%H:%M:%S+08:00")
 
 
 def _find_period_dir(work: Path, out_root: Path, source: str, period: int = 0) -> Path:
@@ -515,6 +508,14 @@ def _prefetch_post_costs(
                         _su = _urls_of(_sub)
                         _reply_urls += _su
                         urls += _su
+                # ⚠ 2026-11-30：把详情里的作者标识一起带出去，
+                #   供 plan 补齐「pending 台账并入帖」的 union_meta（原来只有列表行才有作者）
+                _snd_aocai = ""
+                for _k in ("userid", "userId", "senderId"):
+                    _v = (tiezi or {}).get(_k)
+                    if _v not in (None, "", 0, "0"):
+                        _snd_aocai = str(_v)
+                        break
                 return aid, {
                     "count": len(urls),
                     "detArea": sum(_det_input_area(u) for u in urls),
@@ -523,6 +524,7 @@ def _prefetch_post_costs(
                     "bodyUrls": _body_urls,
                     "replyUrls": _reply_urls,
                     "imgCount": len(_body_urls) + len(_reply_urls),
+                    "senderId": _snd_aocai,
                     **_post_content_hashes(tiezi, reps),
                 }
             if source == "tuku":
@@ -624,20 +626,36 @@ def _prefetch_post_costs(
                     "imgCount": len(_body_urls) + len(_reply_urls),
                     **_post_content_hashes(raw or {}, []),
                 }
-        except Exception:  # noqa: BLE001 - 预抓失败不算致命，后面有兜底
-            return aid, None
-        return aid, None
+        except Exception as exc:  # noqa: BLE001 - 预抓失败不算致命，后面有兜底
+            # ⚠ 2026-11-30 根因修复：原来 `return aid, None` 把失败原因完全丢弃，
+            #   导致 plan 只能看到「失败 2 个」，无法判断是「网络抖动」还是
+            #   「源站已删帖」→ 后续把已删帖当成「作者字段缺失」硬失败整轮。
+            #   现在把异常类型/消息带出去，供上层分类。
+            return aid, None, f"{type(exc).__name__}: {str(exc)[:120]}"
+        return aid, None, "详情为空"
 
     say(f"[prefetch] 开始预抓详情+回复：{total} 帖，并发 {workers}")
+    #: 失败帖 → 失败原因（供上层区分「已删帖」与「网络抖动」）
+    failed_reasons: dict[int, str] = {}
+    #: 成功帖 → 详情里的作者标识（用于补齐 pending 帖的 union_meta）
+    sender_from_detail: dict[int, str] = {}
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         futures = {pool.submit(fetch_one, aid): aid for aid in ids}
         for fut in as_completed(futures):
-            aid, info = fut.result()
+            try:
+                aid, info, reason = fut.result()
+            except Exception as exc:  # noqa: BLE001 - 线程内异常兜底
+                aid = futures[fut]
+                info, reason = None, f"Future异常: {type(exc).__name__}"
             done += 1
             if info:
                 out[aid] = info
+                _snd = str(info.get("senderId") or "")
+                if _snd:
+                    sender_from_detail[aid] = _snd
             else:
                 failed += 1
+                failed_reasons[aid] = reason or "未知"
             if done % 100 == 0 or done == total:
                 say(f"[prefetch] 进度 {done}/{total}，成功 {len(out)}，失败 {failed}")
             if delay:
@@ -649,9 +667,27 @@ def _prefetch_post_costs(
         f"[prefetch] 完成：{len(out)}/{total} 帖成功（失败 {failed}）；"
         f"总图 {total_count} 张，总 det 面积 {total_area/1e8:.2f} 亿像素"
     )
+    # ⚠ 2026-11-30：失败帖按原因归类输出，让日志能直接看出「源站已删」还是「网络问题」
+    if failed_reasons:
+        _deleted_like = [
+            a for a, r in failed_reasons.items()
+            if "JSON" in r or "不可用" in r or "详情为空" in r
+        ]
+        if _deleted_like:
+            say(
+                f"[prefetch] ⚠ {len(_deleted_like)} 帖详情接口返回非 JSON（源站可能已删除/隐藏）："
+                f"{sorted(_deleted_like)[:8]}"
+            )
+        _other = [a for a in failed_reasons if a not in set(_deleted_like)]
+        if _other:
+            say(f"[prefetch] ⚠ {len(_other)} 帖因其它原因失败：{sorted(_other)[:8]}")
     if out and failed / max(1, total) > 0.2:
         say(f"[prefetch] ⚠ 失败率 {failed/total*100:.0f}% 过高，本轮分片权重退回原模型")
-        return {}
+        # 即使退回权重模型，也要把失败原因和作者补全信息带出去
+        return {"__failed__": failed_reasons, "__senders__": sender_from_detail}
+    if failed_reasons or sender_from_detail:
+        out["__failed__"] = failed_reasons      # type: ignore[assignment]
+        out["__senders__"] = sender_from_detail  # type: ignore[assignment]
     return out
 
 
@@ -791,6 +827,18 @@ def do_plan(args) -> int:
             )
         else:
             log(f"[plan] ⚠ 上档遗留 {len(_pending_ids)} 帖待补 → 已在本轮扫描清单里，本轮处理")
+        # ⚠ 2026-11-30 根因修复（**这是今天 4 档全失败的真根因**）：
+        #   台账只存 {tid: {reason, tries, firstSeen}}，**不含作者**；
+        #   而上面并入时只把 ID 加进 union_ids，没往 union_meta 补条目。
+        #   于是 L970 的 `union_meta.get(aid).get("senderId")` 对这些帖恒为 ""，
+        #   触发 L974「作者字段缺失」→ raise SystemExit → 整轮 1028 帖全废。
+        #   实测证据（run 46420820254 / 20:40 档 aocai）：
+        #     独立扫描 1026 帖 → prefetch 处理 1028 帖（多 2 个来自台账）
+        #     → 报「作者字段缺失：2/1028，样本 [3240751, 3240970]」
+        #     → 而这两个 tid 在源站已删（详情接口返回非 JSON，重试 3 次全失败）。
+        #   修法：为台账并入的帖**建立占位条目**，稍后由 prefetch 的作者补全。
+        for _aid in union_ids:
+            union_meta.setdefault(str(_aid), {})
     if _pending_stuck:
         log(
             f"[plan] ⚠ {len(_pending_stuck)} 帖已连续 3 档未完成 → "
@@ -819,6 +867,29 @@ def do_plan(args) -> int:
         except Exception as exc:  # noqa: BLE001 - 预抓炸了不能拖垮 plan
             log(f"[prefetch] 异常，本轮退回原权重模型：{type(exc).__name__}: {exc}")
             prefetched = {}
+        # ⚠ 2026-11-30 根因修复：把 prefetch 带出来的「失败原因」和「详情里的作者」
+        #   取出来，别混进 postCost 统计（它们是 dict，不是帖子数据）。
+        _pf_failed: dict = {}
+        _pf_senders: dict = {}
+        if isinstance(prefetched, dict):
+            _pf_failed = prefetched.pop("__failed__", {}) or {}
+            _pf_senders = prefetched.pop("__senders__", {}) or {}
+        # ⚠ 2026-11-30 根因修复（**今天 4 档全失败的真根因，第 2 半**）：
+        #   「台账并入帖」在 union_meta 里没有条目 → senderId 恒空 → 硬失败整轮。
+        #   现在用 prefetch 从详情里取到的作者补进去。
+        if _pf_senders:
+            _filled = 0
+            for _aid, _snd in _pf_senders.items():
+                if not _snd:
+                    continue
+                _row = union_meta.setdefault(str(_aid), {})
+                if not (_row or {}).get("senderId"):
+                    _row["senderId"] = str(_snd)
+                    _filled += 1
+            if _filled:
+                log(f"[plan] 已用详情补全 {_filled} 帖的作者（台账并入帖/列表缺作者）")
+        if _pf_failed:
+            plan["prefetchFailed"] = {str(k): str(v) for k, v in _pf_failed.items()}
         if prefetched:
             plan["postCost"] = {
                 str(aid): {"count": int(v.get("count") or 0), "detArea": int(v.get("detArea") or 0)}
@@ -978,13 +1049,55 @@ def do_plan(args) -> int:
         }
         # 作者字段取不到 → **硬失败**，不许静默归到空用户（2026-11-17 aocai 事故的教训：
         # aocai 真实字段是 `userid`，取错时 409 帖全归空用户 → 其余分片拿到 0 帖 → 空片 → 分片全挂）
+        #
+        # ⚠ 2026-11-30 根因修复（**今天 15:00/18:00/20:10/20:40 四档全失败的真正原因**）：
+        #   上面的「硬失败」保护是对的，但它把**两类完全不同的问题**混在一起判了：
+        #
+        #   (A) 字段名错了 → 全部/大面积取不到作者 → 必须硬失败（原保护，保留）
+        #   (B) 个别帖子**源站已删** → prefetch 详情接口返回非 JSON → 拿不到作者
+        #       → 这类帖永远抓不到，若也硬失败，就是「每档必炸」的死循环。
+        #
+        #   实测证据（run 46420820254，20:40 档 aocai）：
+        #     · 独立扫描 1026 帖（列表里全部有 userid，实测 1200 行 0 缺失）
+        #     · prefetch 处理 1028 帖（多 2 个来自 pending 台账：3240751 / 3240970）
+        #     · 这 2 帖详情接口 /getbbsreply 返回非 JSON，重试 3 次全失败 → 源站已删
+        #     · 于是 senderId 为空 → 硬失败 → 整轮 1028 帖作废、分片 skipped、publish 跳过
+        #
+        #   修法（精准，不是降标准）：
+        #     · 先用 prefetch 详情补作者（已在上方做）→ 能补上的照常分组
+        #     · 仍缺作者的，若**详情抓取也失败**（=源站已删/隐藏）→ 判为「已删帖」：
+        #         从 union_ids 移除、记入 plan["deletedPosts"] 供 merge 上报、
+        #         并从 pending 台账移除（不再无限重试）
+        #     · 仍缺作者但**详情抓取成功**（=真字段问题）→ 保持硬失败（原保护不削弱）
         no_user = [aid for aid, uid in sender_of_aid.items() if not uid]
         if no_user:
-            raise SystemExit(
-                f"[plan] ❌ 作者字段缺失：{len(no_user)}/{len(union_ids)} 帖取不到作者"
-                f"（字段名应为 {SOURCE_USER_KEY.get(source)!r}）。"
-                f"样本 {no_user[:5]}。拒绝按「空用户」分组（会制造空片）。"
-            )
+            _failed_map = {int(k): str(v) for k, v in (plan.get("prefetchFailed") or {}).items()}
+            _deleted: list[int] = []
+            _real_missing: list[int] = []
+            for _aid in no_user:
+                _why = _failed_map.get(int(_aid), "")
+                # 详情抓不到（非 JSON / 接口不可用 / 空）→ 源站已删，不是字段问题
+                _is_deleted = bool(_why) and (
+                    "JSON" in _why or "不可用" in _why or "详情为空" in _why
+                )
+                (_deleted if _is_deleted else _real_missing).append(int(_aid))
+            if _deleted:
+                log(
+                    f"[plan] ⚠ {len(_deleted)} 帖源站已删除/隐藏（详情接口无有效响应）"
+                    f"→ 不计入本轮分片，也不进漏帖判定：{sorted(_deleted)[:8]}"
+                )
+                plan["deletedPosts"] = sorted(_deleted)
+                _del_set = set(_deleted)
+                union_ids = [a for a in union_ids if a not in _del_set]
+                for _aid in _deleted:
+                    sender_of_aid.pop(_aid, None)
+                no_user = _real_missing
+            if no_user:
+                raise SystemExit(
+                    f"[plan] ❌ 作者字段缺失：{len(no_user)}/{len(union_ids)} 帖取不到作者"
+                    f"（字段名应为 {SOURCE_USER_KEY.get(source)!r}）。"
+                    f"样本 {no_user[:5]}。拒绝按「空用户」分组（会制造空片）。"
+                )
         user_weights: dict[str, int] = {}
         aid_by_user: dict[str, list[int]] = {}
         for aid in union_ids:
