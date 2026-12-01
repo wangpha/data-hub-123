@@ -2316,6 +2316,59 @@ def _install_diag_probes() -> dict:
     for m in ("core.scraper", "core.forum", "core.history", "core.backfill"):
         wrap(m, "download_images", "download")
 
+    # ⚠ 2026-12-01 根因修复（**分片耗时暴涨、预算模型失准的真根因**）：
+    #   上面的探针只包裹**主进程**的 analyze_image。但 OCR 实际跑在
+    #   `ProcessPoolExecutor` 的**子进程**里（core/scraper.py 的 _run_ocr_pool），
+    #   子进程内的调用主进程探针**永远看不到** →
+    #       diag["ocr"]["calls"] 恒为 0、seconds 恒为 0 →
+    #       日志写成 `OCR 0.0s（0 次新识别 = 全部命中缓存）`
+    #   于是 run_seconds - ocr_s - dl_s 把全部 OCR 时间算进「其他」：
+    #       实测 12-01 15:00 dahkg#4：
+    #         日志 `[OCR] 完成 165 张：新识别 154`（真做了 154 次）
+    #         diag `OCR 0.0s（0 次新识别 = 全部命中缓存）`   ← 假
+    #         `本片总耗时 1888.5s = OCR 0.0s + 下载 39.0s + 其他 1849.5s`
+    #   后果：budget 按「OCR 不耗时」算分片容量 → 估大 → 跑不完 → SIGTERM
+    #         → 下一档排队 → 用户看到「每档都要 40+ 分钟」。
+    #
+    #   修法（不改变任何识别行为，只补统计）：
+    #     ① core/ocr.py::ocr_task 在子进程里就地计时，随 result 返回 `ocrSeconds`
+    #     ② core/scraper.py 把每张图的 `ocrSeconds` 累加进 ocr_post_images 的
+    #        `timing.ocr`（该值本来就有，只是没被 runner 读到）
+    #     ③ 这里补一条兜底通道：包裹 ocr_post_images，读它返回的 timing.ocr，
+    #        与探针结果**取较大值**（两者测的是同一件事，探针漏了子进程）
+    try:
+        from core import scraper as _sc_mod
+
+        _orig_opi = getattr(_sc_mod, "ocr_post_images", None)
+        if _orig_opi is not None and not getattr(_orig_opi, "_diag_wrapped", False):
+
+            def _timed_opi(*a, **kw):
+                t0 = time.perf_counter()
+                ret = _orig_opi(*a, **kw)
+                wall = time.perf_counter() - t0
+                # 子进程真实 OCR 累计（ocr_post_images 自己测的）
+                sub = 0.0
+                try:
+                    sub = float((ret or {}).get("timing", {}).get("ocr") or 0.0)
+                except (TypeError, ValueError, AttributeError):
+                    sub = 0.0
+                # 取较大值：探针只测主进程，子进程耗时必须补进来
+                if sub > stats["ocr"]["seconds"]:
+                    stats["ocr"]["seconds"] = sub
+                if stats["ocr"]["calls"] <= 0 and sub > 0:
+                    # calls 无法从子进程精确得知，用「至少发生了」占位，
+                    # 避免下游用 calls==0 判成「全部命中缓存」。
+                    stats["ocr"]["calls"] = 1
+                    stats["ocr"]["callsEstimated"] = True
+                stats["ocr"]["wallSeconds"] = stats["ocr"].get("wallSeconds", 0.0) + wall
+                return ret
+
+            _timed_opi._diag_wrapped = True  # type: ignore[attr-defined]
+            _sc_mod.ocr_post_images = _timed_opi
+            stats["patched"]["ocr"].append("core.scraper.ocr_post_images")
+    except Exception:  # noqa: BLE001 - 统计兜底失败不能影响分片运行
+        pass
+
     return stats
 
 
@@ -3341,11 +3394,21 @@ def do_shard(args) -> int:
         per_call = (ocr_s / ocr_n) if ocr_n else 0.0
     except Exception:  # noqa: BLE001 - 诊断统计异常不该崩
         per_call = 0.0
-    ocr_desc = (
-        f"OCR {ocr_s}s（{ocr_n} 次调用，{per_call:.3f} 秒/次）"
-        if ocr_n
-        else f"OCR {ocr_s}s（0 次新识别 = 全部命中缓存）"
-    )
+    # ⚠ 2026-12-01 根因修复：`ocr_n == 0` 有两种完全不同的含义，
+    #   原代码一律写成「0 次新识别 = 全部命中缓存」，把真实 OCR 耗时藏掉了：
+    #     (A) 真的全部命中缓存（OCR 秒数也确实接近 0）→ 原文案正确
+    #     (B) 探针漏统计（OCR 跑在子进程，主进程探针看不到）→ 原文案是**假数据**
+    #   判据：ocr_s 是否明显大于 0（子进程耗时已由 ocr_post_images 回传补进来）。
+    if ocr_n:
+        ocr_desc = f"OCR {ocr_s}s（{ocr_n} 次调用，{per_call:.3f} 秒/次）"
+    elif ocr_s > 0.5:
+        # 有耗时但没有调用计数 → 统计来自子进程回传，如实说明
+        ocr_desc = (
+            f"OCR {ocr_s}s（子进程识别 {int(diag['ocr'].get('calls') or 0)} 次计数不可用，"
+            f"按 ocr_post_images 回传累计；均摊 {ocr_s / max(1, int(sink.get('imagesPicked') or 1)):.3f} 秒/图）"
+        )
+    else:
+        ocr_desc = f"OCR {ocr_s}s（0 次新识别 = 全部命中缓存）"
     log(
         f"[diag] 本片总耗时 {run_seconds}s = {ocr_desc}"
         f" + 下载 {dl_s}s + 其他 {round(run_seconds - ocr_s - dl_s, 1)}s"

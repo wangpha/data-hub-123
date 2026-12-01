@@ -30,9 +30,9 @@
       "module": "dahkg",
       "src": "D:\\qode工作区\\core\\dahkg.py",
       "dst": "D:\\qode工作区\\work\\repo\\liuhe-collect\\cloud\\core\\dahkg.pyc",
-      "srcBytes": 44471,
-      "pycBytes": 54504,
-      "sha256": "79c3dc9b84e8d50390dec898c0f280c656c3d90d0cf5d0375fdbfe442b96f71c"
+      "srcBytes": 51426,
+      "pycBytes": 58636,
+      "sha256": "57b206275ff7b695566462251a203cdb87c74ddc35e9cd0de6016aef6830a8c7"
     },
     {
       "module": "fileio",
@@ -46,9 +46,9 @@
       "module": "forum",
       "src": "D:\\qode工作区\\core\\forum.py",
       "dst": "D:\\qode工作区\\work\\repo\\liuhe-collect\\cloud\\core\\forum.pyc",
-      "srcBytes": 76869,
-      "pycBytes": 96863,
-      "sha256": "fa1a6d11a3aedaa1ddfdf9e65fef60359b346e535499d4396e0cf20264400cba"
+      "srcBytes": 93661,
+      "pycBytes": 105693,
+      "sha256": "37b862f09f9ec320acb33f1e8c112703223c9e399e645ab3bba9f908e1d5648b"
     },
     {
       "module": "history",
@@ -78,9 +78,9 @@
       "module": "ocr",
       "src": "D:\\qode工作区\\core\\ocr.py",
       "dst": "D:\\qode工作区\\work\\repo\\liuhe-collect\\cloud\\core\\ocr.pyc",
-      "srcBytes": 277751,
-      "pycBytes": 318430,
-      "sha256": "287db38bdb744f0a59a0edafe00cf8dd58c21f86a4bdb99ad00df4fcd89c5dd9"
+      "srcBytes": 290460,
+      "pycBytes": 322506,
+      "sha256": "74483d5d36f73242d9ddbe56000b0c674bf4f8a9b387559930faab0d4cc3f32a"
     },
     {
       "module": "ocr_samples",
@@ -94,9 +94,9 @@
       "module": "paths",
       "src": "D:\\qode工作区\\core\\paths.py",
       "dst": "D:\\qode工作区\\work\\repo\\liuhe-collect\\cloud\\core\\paths.pyc",
-      "srcBytes": 3698,
-      "pycBytes": 6272,
-      "sha256": "60f43dd17d89c2dbb17737b2300b60d0cb4e1d378dda42951d59b84cd31bc149"
+      "srcBytes": 11538,
+      "pycBytes": 15256,
+      "sha256": "88158173990991bae5a9f305f12d870aab3222aca60a2cda0aacd7496647b44f"
     },
     {
       "module": "proxypool",
@@ -126,25 +126,25 @@
       "module": "scraper",
       "src": "D:\\qode工作区\\core\\scraper.py",
       "dst": "D:\\qode工作区\\work\\repo\\liuhe-collect\\cloud\\core\\scraper.pyc",
-      "srcBytes": 262925,
-      "pycBytes": 264828,
-      "sha256": "8f72f971d7b520d036ef9e21fb140be74f6b3136b7cf32a5f4a237f3e36237b4"
+      "srcBytes": 295064,
+      "pycBytes": 282034,
+      "sha256": "28d19b61827bff7c4528e2f32a406deb7bcbdd0b27102e882b0f0143a33e3184"
     },
     {
       "module": "source",
       "src": "D:\\qode工作区\\core\\source.py",
       "dst": "D:\\qode工作区\\work\\repo\\liuhe-collect\\cloud\\core\\source.pyc",
-      "srcBytes": 3248,
-      "pycBytes": 3877,
-      "sha256": "a56e2734aaed9158f34d8a8877ec308e4815146ab3d2980c5a65a49945575eb4"
+      "srcBytes": 5603,
+      "pycBytes": 5735,
+      "sha256": "23b692a98436d0f970aa540ff8d3a632d3cc80568f4b18114ad0a8e4548d772d"
     },
     {
       "module": "text_report",
       "src": "D:\\qode工作区\\core\\text_report.py",
       "dst": "D:\\qode工作区\\work\\repo\\liuhe-collect\\cloud\\core\\text_report.pyc",
-      "srcBytes": 50906,
-      "pycBytes": 63961,
-      "sha256": "564fd252d28f05a84df1be03bd13ce067715fd35def5e64aa245df356b3f6c47"
+      "srcBytes": 57699,
+      "pycBytes": 67013,
+      "sha256": "f1a9eb46e06a52eb11d9c168c3d8ec49834831833fe1fe479a95d98a193b67ea"
     },
     {
       "module": "user_content",
@@ -164,6 +164,6 @@
     }
   ],
   "count": 20,
-  "totalPycBytes": 2048016,
-  "compiledAt": "2026-11-16 09:30:31"
+  "totalPycBytes": 2096154,
+  "compiledAt": "2026-12-01 21:00:57"
 }
