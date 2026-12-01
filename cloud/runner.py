@@ -2336,17 +2336,23 @@ def _install_diag_probes() -> dict:
     #        `timing.ocr`（该值本来就有，只是没被 runner 读到）
     #     ③ 这里补一条兜底通道：包裹 ocr_post_images，读它返回的 timing.ocr，
     #        与探针结果**取较大值**（两者测的是同一件事，探针漏了子进程）
+    #   ⚠⚠ 2026-12-01 二次修复（第一次只包了 core.scraper，实测无效）：
+    #       `core/forum.py` L38 是 `from .scraper import ocr_post_images`，
+    #       把函数**直接绑定**到自己命名空间；dahkg 走 `forum.process_media`
+    #       → 调的是 `forum.ocr_post_images`，不是 `scraper.ocr_post_images`。
+    #       只改 scraper 属性时 forum 仍指向原函数 → 探针不生效。
+    #       （与 L2285-2291 记录的「各自包裹自己的当前绑定」是同一类坑。）
+    #       所以必须遍历**所有持有该函数的模块**，逐个替换。
     try:
-        from core import scraper as _sc_mod
+        import importlib as _il
 
-        _orig_opi = getattr(_sc_mod, "ocr_post_images", None)
-        if _orig_opi is not None and not getattr(_orig_opi, "_diag_wrapped", False):
+        def _make_timed(fn):
+            """把一个 ocr_post_images 包成计时版。"""
 
             def _timed_opi(*a, **kw):
                 t0 = time.perf_counter()
-                ret = _orig_opi(*a, **kw)
+                ret = fn(*a, **kw)
                 wall = time.perf_counter() - t0
-                # 子进程真实 OCR 累计（ocr_post_images 自己测的）
                 sub = 0.0
                 try:
                     sub = float((ret or {}).get("timing", {}).get("ocr") or 0.0)
@@ -2356,16 +2362,31 @@ def _install_diag_probes() -> dict:
                 if sub > stats["ocr"]["seconds"]:
                     stats["ocr"]["seconds"] = sub
                 if stats["ocr"]["calls"] <= 0 and sub > 0:
-                    # calls 无法从子进程精确得知，用「至少发生了」占位，
-                    # 避免下游用 calls==0 判成「全部命中缓存」。
                     stats["ocr"]["calls"] = 1
                     stats["ocr"]["callsEstimated"] = True
-                stats["ocr"]["wallSeconds"] = stats["ocr"].get("wallSeconds", 0.0) + wall
+                stats["ocr"]["wallSeconds"] = (
+                    stats["ocr"].get("wallSeconds", 0.0) + wall
+                )
                 return ret
 
             _timed_opi._diag_wrapped = True  # type: ignore[attr-defined]
-            _sc_mod.ocr_post_images = _timed_opi
-            stats["patched"]["ocr"].append("core.scraper.ocr_post_images")
+            return _timed_opi
+
+        #: 所有可能 `from .scraper import ocr_post_images` 的模块
+        _OPI_HOLDERS = (
+            "core.scraper", "core.forum", "core.dahkg",
+            "core.history", "core.backfill", "core.analysis",
+        )
+        for _mn in _OPI_HOLDERS:
+            try:
+                _m = _il.import_module(_mn)
+            except Exception:  # noqa: BLE001 - 模块不存在就跳过
+                continue
+            _cur = getattr(_m, "ocr_post_images", None)
+            if _cur is None or getattr(_cur, "_diag_wrapped", False):
+                continue
+            setattr(_m, "ocr_post_images", _make_timed(_cur))
+            stats["patched"]["ocr"].append(f"{_mn}.ocr_post_images")
     except Exception:  # noqa: BLE001 - 统计兜底失败不能影响分片运行
         pass
 
