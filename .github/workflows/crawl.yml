@@ -759,6 +759,12 @@ jobs:
           if fs:
               p = int((json.load(open(fs[0], encoding="utf-8")).get("period") or 0))
           print("period=" + str(p))
+          # ⚠ 2026-12-02：短期号（2026337 → 337）。
+          #   缓存 key 必须用它，否则前缀与历史条目不匹配 → 跨期复用全丢。
+          s = str(p)
+          if s.startswith("2026") and len(s) > 4:
+              s = s[4:]
+          print("period_short=" + s)
           PY
       - name: 恢复元数据缓存（层1·按期隔离）
         uses: actions/cache@v4
@@ -787,10 +793,14 @@ jobs:
           #   修法：key 改为「源+片+期号」，同一期内 5 档共用同一条目
           #        （首档创建，后续档精确命中）→ 条目增长从 85/天 降到 17/期。
           #   跨期复用靠 restore-keys 前缀兜底（内容寻址，安全）。
-          key: ocr-pool-dahkg-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}
+          # ⚠ 2026-12-02 二次修正：期号用**短期号**（如 337），不是完整期号 2026337。
+          #   实测：完整期号会使前缀与旧条目完全不同 → 跨期复用全丢（已实测「缓存池 0 条」）。
+          #   用短期号 + 保留 v4 前缀兜底 → 同期共享 + 跨期复用两不误。
+          key: ocr-pool-dahkg-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period_short }}
           restore-keys: |
-            ocr-pool-dahkg-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}
+            ocr-pool-dahkg-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period_short }}
             ocr-pool-dahkg-sh${{ matrix.shard }}-v5-
+            ocr-pool-dahkg-sh${{ matrix.shard }}-v4-
       - name: 把两层缓存铺回各 .cache 目录
         working-directory: repo
         run: |
@@ -1088,6 +1098,12 @@ jobs:
           if fs:
               p = int((json.load(open(fs[0], encoding="utf-8")).get("period") or 0))
           print("period=" + str(p))
+          # ⚠ 2026-12-02：短期号（2026337 → 337）。
+          #   缓存 key 必须用它，否则前缀与历史条目不匹配 → 跨期复用全丢。
+          s = str(p)
+          if s.startswith("2026") and len(s) > 4:
+              s = s[4:]
+          print("period_short=" + s)
           PY
       - name: 恢复元数据缓存（层1·按期隔离）
         uses: actions/cache@v4
@@ -1108,10 +1124,14 @@ jobs:
         with:
           path: repo/work/ocr-cache
           # ⚠ 2026-12-02 根因修复：key 不再带 run_id，同期内固定（见 dahkg 处详述）
-          key: ocr-pool-aocai-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}
+          # ⚠ 2026-12-02 二次修正：期号用**短期号**（如 337），不是完整期号 2026337。
+          #   实测：完整期号会使前缀与旧条目完全不同 → 跨期复用全丢（已实测「缓存池 0 条」）。
+          #   用短期号 + 保留 v4 前缀兜底 → 同期共享 + 跨期复用两不误。
+          key: ocr-pool-aocai-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period_short }}
           restore-keys: |
-            ocr-pool-aocai-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}
+            ocr-pool-aocai-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period_short }}
             ocr-pool-aocai-sh${{ matrix.shard }}-v5-
+            ocr-pool-aocai-sh${{ matrix.shard }}-v4-
       - name: 把两层缓存铺回各 .cache 目录
         working-directory: repo
         run: |
@@ -1325,6 +1345,12 @@ jobs:
           if fs:
               p = int((json.load(open(fs[0], encoding="utf-8")).get("period") or 0))
           print("period=" + str(p))
+          # ⚠ 2026-12-02：短期号（2026337 → 337）。
+          #   缓存 key 必须用它，否则前缀与历史条目不匹配 → 跨期复用全丢。
+          s = str(p)
+          if s.startswith("2026") and len(s) > 4:
+              s = s[4:]
+          print("period_short=" + s)
           PY
       - name: 恢复元数据缓存（层1·按期隔离）
         uses: actions/cache@v4
@@ -1345,10 +1371,14 @@ jobs:
         with:
           path: repo/work/ocr-cache
           # ⚠ 2026-12-02 根因修复：key 不再带 run_id，同期内固定（见 dahkg 处详述）
-          key: ocr-pool-tuku-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}
+          # ⚠ 2026-12-02 二次修正：期号用**短期号**（如 337），不是完整期号 2026337。
+          #   实测：完整期号会使前缀与旧条目完全不同 → 跨期复用全丢（已实测「缓存池 0 条」）。
+          #   用短期号 + 保留 v4 前缀兜底 → 同期共享 + 跨期复用两不误。
+          key: ocr-pool-tuku-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period_short }}
           restore-keys: |
-            ocr-pool-tuku-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}
+            ocr-pool-tuku-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period_short }}
             ocr-pool-tuku-sh${{ matrix.shard }}-v5-
+            ocr-pool-tuku-sh${{ matrix.shard }}-v4-
       - name: 把两层缓存铺回各 .cache 目录
         working-directory: repo
         run: |
