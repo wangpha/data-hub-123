@@ -1155,10 +1155,45 @@ def reconcile_images(
         declared = int((union_meta.get(str(aid)) or {}).get("imgTotal") or 0)
         body_imgs = post.get("images") or []
         got = len(body_imgs)
+        # ⚠ 2026-12-02 根因修复（run 46856666912 / 18:00 档 dahkg 实测：
+        #   「防线2 图片对账：声明 2036 / 实际 2036 / 不符帖子 0 /
+        #     能下到却没下 24 / 源站404或空 0 ← 不通过」→ 整轮 failure、publish 跳过）：
+        #
+        #   那 24 张图的 `downloadStatus` 实际是 **"corrupt"**，不是「我方没下」：
+        #     ① 分片把图片下载下来了（HTTP 200、字节完整）
+        #     ② OCR 时解码失败（源站给的是结构损坏的图）
+        #     ③ `quarantine_broken_image` 把文件删掉并置 `downloadStatus="corrupt"`
+        #        （core/scraper.py L5425-5431）
+        #   而这里的判据 `not in {exists, downloaded, cached}` 把 corrupt 也算 bad，
+        #   再让 probe 向源站求证 —— 源站此刻回 200（它自己也不知道图是坏的）
+        #   → 判成 recoverable（「能下到却没下」）→ 我方背锅。
+        #
+        #   实测证据：分片日志每批都写「未下载 0」，说明**没有一张是没下的**；
+        #            损坏图在下载阶段就已落盘，是解码阶段才发现坏。
+        #
+        #   修法（精准归类，不放宽判定）：
+        #     · `corrupt` → 归入 `unrecoverable`（源站给的坏图，物理不可救），
+        #       与「404 / 200但0字节」同档：记清单、不判失败。
+        #     · 其余非正常状态（not_processed / budget_skipped / 空值）仍走 probe，
+        #       真漏下的照样判失败。
+        _OK_STATUS = {"exists", "downloaded", "cached"}
         bad_imgs = [
             img for img in body_imgs
-            if str(img.get("downloadStatus") or "") not in {"exists", "downloaded", "cached"}
+            if str(img.get("downloadStatus") or "") not in _OK_STATUS
         ]
+        # 损坏图：下载到了但解码失败，属源站侧不可救，不进 probe
+        corrupt_imgs = [
+            img for img in bad_imgs
+            if str(img.get("downloadStatus") or "").strip().lower() == "corrupt"
+        ]
+        if corrupt_imgs:
+            unrecoverable_total += len(corrupt_imgs)
+            for img in corrupt_imgs:
+                _u = str(img.get("url") or "")
+                if _u:
+                    bad_urls.append(_u)
+            # 从待 probe 列表里剔除（已归类，不再向源站求证）
+            bad_imgs = [img for img in bad_imgs if img not in corrupt_imgs]
         bad_status = [img.get("downloadStatus") for img in bad_imgs]
         for img in bad_imgs:
             url = str(img.get("url") or "")
