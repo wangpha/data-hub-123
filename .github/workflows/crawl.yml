@@ -698,6 +698,10 @@ jobs:
     # （= 15 分钟）。为什么不是 0.9：整轮 = 固定 + 最慢分片 + merge，
     # 0.9 时 dahkg 实测 7+23.7+10 = 40.7 分撞 watchdog 40 分 → publish 被跳过。
     timeout-minutes: 58
+    # ⚠ 2026-12-02：清理旧缓存条目需要 actions:write（否则 gh api DELETE 会 403）
+    permissions:
+      contents: read
+      actions: write
     # 分片只是「预热缓存」，**正确性由 merge 的全量重采 + 五道防线保证**。
     # 2026-11-17 事故：跨期时若干分片报「没有 X 期的帖子」→ 整个 run 变 failure → publish 被跳过，
     # 当天数据没进数据仓。所以这里让分片失败**不连累整轮**：
@@ -774,9 +778,19 @@ jobs:
         uses: actions/cache@v4
         with:
           path: repo/work/ocr-cache
-          key: ocr-pool-dahkg-sh${{ matrix.shard }}-v4-${{ github.run_id }}
+          # ⚠ 2026-12-02 根因修复（缓存条目无限累积 → 9.59 GB / 10 GB）：
+          #   原 key 带 run_id → 每次 run 新建一个条目（永不删除），
+          #   17 个「源×片」组 × 每天 5 档 = 每天新增 85 个 × 25.5 MB ≈ 2.1 GB/天
+          #   → 4 天就堆到 385 个 / 9.59 GB（实测）。
+          #   一旦撞 10 GB 硬上限 → GitHub LRU 淘汰最旧条目
+          #   → restore-keys 命中的是缺数据的旧条目 → 已识别的图重新识别（耗时暴涨）。
+          #   修法：key 改为「源+片+期号」，同一期内 5 档共用同一条目
+          #        （首档创建，后续档精确命中）→ 条目增长从 85/天 降到 17/期。
+          #   跨期复用靠 restore-keys 前缀兜底（内容寻址，安全）。
+          key: ocr-pool-dahkg-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}
           restore-keys: |
-            ocr-pool-dahkg-sh${{ matrix.shard }}-v4-
+            ocr-pool-dahkg-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}
+            ocr-pool-dahkg-sh${{ matrix.shard }}-v5-
       - name: 把两层缓存铺回各 .cache 目录
         working-directory: repo
         run: |
@@ -841,6 +855,90 @@ jobs:
               exit 0
             fi
             exit $code
+      # ⚠ 2026-12-02 根因修复：主动清理同组旧缓存条目，防止无限累积撞 10 GB 上限。
+      #   实测：385 个 ocr-pool 条目 = 9.59 GB / 10 GB，每天新增 ≈ 2.1 GB。
+      #   一旦撞上限 → LRU 淘汰 → restore 命中缺数据的旧条目
+      #   → 已识别的图重新识别（两个锅：耗时暴涨 + 存不进新结果）。
+      #   每组（源×片）只保留最新 2 个，其余删除 → 体积恒定 ≈ 1 GB。
+      - name: 清理同组旧缓存（保留最新 2 个）
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MY_KEY: "ocr-pool-dahkg-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}"
+          GROUP_PREFIX: "ocr-pool-dahkg-sh${{ matrix.shard }}-"
+        run: |
+          set +e
+          # 列出本组全部条目（按创建时间降序）
+          gh api "repos/$REPO/actions/caches?per_page=100" --paginate             --jq ".actions_caches[] | select(.key | startswith(\"$GROUP_PREFIX\")) | [.id, .key, .created_at] | @tsv"             > /tmp/caches.tsv 2>/dev/null || true
+          total=$(wc -l < /tmp/caches.tsv 2>/dev/null || echo 0)
+          echo "本组共 $total 个条目（前缀 $GROUP_PREFIX）"
+          # 保留最新 2 个（tsv 已按 created_at 降序），其余删除
+          if [ "$total" -gt 2 ]; then
+            tail -n +3 /tmp/caches.tsv | while IFS=$'	' read -r cid ckey cts; do
+              [ -z "$cid" ] && continue
+              echo "  删除旧条目 $ckey ($cts)"
+              gh api -X DELETE "repos/$REPO/actions/caches/$cid" 2>/dev/null || true
+            done
+          fi
+          echo "清理完成"
+      # ⚠ 2026-12-02 根因修复：主动清理同组旧缓存条目，防止无限累积撞 10 GB 上限。
+      #   实测：385 个 ocr-pool 条目 = 9.59 GB / 10 GB，每天新增 ≈ 2.1 GB。
+      #   一旦撞上限 → LRU 淘汰 → restore 命中缺数据的旧条目
+      #   → 已识别的图重新识别（两个锅：耗时暴涨 + 存不进新结果）。
+      #   每组（源×片）只保留最新 2 个，其余删除 → 体积恒定 ≈ 1 GB。
+      - name: 清理同组旧缓存（保留最新 2 个）
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MY_KEY: "ocr-pool-aocai-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}"
+          GROUP_PREFIX: "ocr-pool-aocai-sh${{ matrix.shard }}-"
+        run: |
+          set +e
+          # 列出本组全部条目（按创建时间降序）
+          gh api "repos/$REPO/actions/caches?per_page=100" --paginate             --jq ".actions_caches[] | select(.key | startswith(\"$GROUP_PREFIX\")) | [.id, .key, .created_at] | @tsv"             > /tmp/caches.tsv 2>/dev/null || true
+          total=$(wc -l < /tmp/caches.tsv 2>/dev/null || echo 0)
+          echo "本组共 $total 个条目（前缀 $GROUP_PREFIX）"
+          # 保留最新 2 个（tsv 已按 created_at 降序），其余删除
+          if [ "$total" -gt 2 ]; then
+            tail -n +3 /tmp/caches.tsv | while IFS=$'	' read -r cid ckey cts; do
+              [ -z "$cid" ] && continue
+              echo "  删除旧条目 $ckey ($cts)"
+              gh api -X DELETE "repos/$REPO/actions/caches/$cid" 2>/dev/null || true
+            done
+          fi
+          echo "清理完成"
+      # ⚠ 2026-12-02 根因修复：主动清理同组旧缓存条目，防止无限累积撞 10 GB 上限。
+      #   实测：385 个 ocr-pool 条目 = 9.59 GB / 10 GB，每天新增 ≈ 2.1 GB。
+      #   一旦撞上限 → LRU 淘汰 → restore 命中缺数据的旧条目
+      #   → 已识别的图重新识别（两个锅：耗时暴涨 + 存不进新结果）。
+      #   每组（源×片）只保留最新 2 个，其余删除 → 体积恒定 ≈ 1 GB。
+      - name: 清理同组旧缓存（保留最新 2 个）
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MY_KEY: "ocr-pool-tuku-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}"
+          GROUP_PREFIX: "ocr-pool-tuku-sh${{ matrix.shard }}-"
+        run: |
+          set +e
+          # 列出本组全部条目（按创建时间降序）
+          gh api "repos/$REPO/actions/caches?per_page=100" --paginate             --jq ".actions_caches[] | select(.key | startswith(\"$GROUP_PREFIX\")) | [.id, .key, .created_at] | @tsv"             > /tmp/caches.tsv 2>/dev/null || true
+          total=$(wc -l < /tmp/caches.tsv 2>/dev/null || echo 0)
+          echo "本组共 $total 个条目（前缀 $GROUP_PREFIX）"
+          # 保留最新 2 个（tsv 已按 created_at 降序），其余删除
+          if [ "$total" -gt 2 ]; then
+            tail -n +3 /tmp/caches.tsv | while IFS=$'	' read -r cid ckey cts; do
+              [ -z "$cid" ] && continue
+              echo "  删除旧条目 $ckey ($cts)"
+              gh api -X DELETE "repos/$REPO/actions/caches/$cid" 2>/dev/null || true
+            done
+          fi
+          echo "清理完成"
       - name: 收集两层缓存（meta 按期 / OCR 跨期）
         if: always()
         working-directory: repo
@@ -929,6 +1027,10 @@ jobs:
     # （= 15 分钟）。为什么不是 0.9：整轮 = 固定 + 最慢分片 + merge，
     # 0.9 时 dahkg 实测 7+23.7+10 = 40.7 分撞 watchdog 40 分 → publish 被跳过。
     timeout-minutes: 58
+    # ⚠ 2026-12-02：清理旧缓存条目需要 actions:write（否则 gh api DELETE 会 403）
+    permissions:
+      contents: read
+      actions: write
     # 分片只是「预热缓存」，**正确性由 merge 的全量重采 + 五道防线保证**。
     # 2026-11-17 事故：跨期时若干分片报「没有 X 期的帖子」→ 整个 run 变 failure → publish 被跳过，
     # 当天数据没进数据仓。所以这里让分片失败**不连累整轮**：
@@ -1005,9 +1107,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: repo/work/ocr-cache
-          key: ocr-pool-aocai-sh${{ matrix.shard }}-v4-${{ github.run_id }}
+          # ⚠ 2026-12-02 根因修复：key 不再带 run_id，同期内固定（见 dahkg 处详述）
+          key: ocr-pool-aocai-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}
           restore-keys: |
-            ocr-pool-aocai-sh${{ matrix.shard }}-v4-
+            ocr-pool-aocai-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}
+            ocr-pool-aocai-sh${{ matrix.shard }}-v5-
       - name: 把两层缓存铺回各 .cache 目录
         working-directory: repo
         run: |
@@ -1160,6 +1264,10 @@ jobs:
     # （= 15 分钟）。为什么不是 0.9：整轮 = 固定 + 最慢分片 + merge，
     # 0.9 时 dahkg 实测 7+23.7+10 = 40.7 分撞 watchdog 40 分 → publish 被跳过。
     timeout-minutes: 58
+    # ⚠ 2026-12-02：清理旧缓存条目需要 actions:write（否则 gh api DELETE 会 403）
+    permissions:
+      contents: read
+      actions: write
     # 分片只是「预热缓存」，**正确性由 merge 的全量重采 + 五道防线保证**。
     # 2026-11-17 事故：跨期时若干分片报「没有 X 期的帖子」→ 整个 run 变 failure → publish 被跳过，
     # 当天数据没进数据仓。所以这里让分片失败**不连累整轮**：
@@ -1236,9 +1344,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: repo/work/ocr-cache
-          key: ocr-pool-tuku-sh${{ matrix.shard }}-v4-${{ github.run_id }}
+          # ⚠ 2026-12-02 根因修复：key 不再带 run_id，同期内固定（见 dahkg 处详述）
+          key: ocr-pool-tuku-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}
           restore-keys: |
-            ocr-pool-tuku-sh${{ matrix.shard }}-v4-
+            ocr-pool-tuku-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period }}
+            ocr-pool-tuku-sh${{ matrix.shard }}-v5-
       - name: 把两层缓存铺回各 .cache 目录
         working-directory: repo
         run: |
