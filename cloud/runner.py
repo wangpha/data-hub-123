@@ -434,7 +434,7 @@ def _prefetch_post_costs(
                     "imgCount": len(_body_urls) + len(_reply_urls),
                     # 【内容指纹】零额外请求：详情和回复都已经抓在手里了（用户第四节）
                     **_post_content_hashes(detail, reps),
-                }
+                }, ""
             if source == "aocai":
                 from core import forum as forum_mod
 
@@ -526,7 +526,7 @@ def _prefetch_post_costs(
                     "imgCount": len(_body_urls) + len(_reply_urls),
                     "senderId": _snd_aocai,
                     **_post_content_hashes(tiezi, reps),
-                }
+                }, ""
             if source == "tuku":
                 from core import scraper
 
@@ -625,7 +625,7 @@ def _prefetch_post_costs(
                     "replyUrls": _reply_urls,
                     "imgCount": len(_body_urls) + len(_reply_urls),
                     **_post_content_hashes(raw or {}, []),
-                }
+                }, ""
         except Exception as exc:  # noqa: BLE001 - 预抓失败不算致命，后面有兜底
             # ⚠ 2026-11-30 根因修复：原来 `return aid, None` 把失败原因完全丢弃，
             #   导致 plan 只能看到「失败 2 个」，无法判断是「网络抖动」还是
@@ -1966,6 +1966,13 @@ def _slice_items(items, shard: int, total: int, sink: dict, planned_ids: set[int
 
     sink["picked"] = len(picked)
     sink["imagesPicked"] = sum(_item_image_weight(it) for it in picked)
+    # ⚠ 2026-12-02：本片负责的帖子 ID 清单。
+    #   仅用于「日志口径修正」——让 shard 结束行能按 postCost 打印**真实图数**
+    #   而不是把 `imagesPicked`（秒×10 权重）冒充成图数（实测差 15.8 倍）。
+    try:
+        sink["pickedIds"] = [_plan_item_id(it) for it in picked if _plan_item_id(it)]
+    except Exception:  # noqa: BLE001 - 纯日志用，失败不影响主流程
+        sink["pickedIds"] = []
     return (picked, *meta) if meta else picked
 
 
@@ -3212,10 +3219,50 @@ def do_shard(args) -> int:
         from . import budget as _budget
 
         post_cost = (plan.get("postCost") or {})
+        # ⚠ 2026-12-02 根因修复（**每档 40+ 分钟的直接原因**）：
+        #
+        #   实测 run 46806655776（12-02 12:00 档）plan dahkg：
+        #     [prefetch] 完成：0/667 帖成功（失败 667）
+        #     [plan] 分片均衡（learned-images）：8 片，总权重 667；每片 [82, 82, ...]
+        #     [shard] 本片 82 图 …   ← 预算按「82 图」算 → 预计 1.3 分钟
+        #   而分片实际处理 **1297 张**（新识别 1021 + 缓存命中 276）→ 跑了 22.9 分钟。
+        #
+        #   链条：prefetch 全失败 → plan["postCost"] 为空 →
+        #         原代码 `info.get("count") or 1` → **每帖按 1 张图算** →
+        #         total_imgs 严重偏低（667 帖算成 667 图，真实约 1.3 万张）→
+        #         budget 判「很快」→ 分片容量估大 → 实际跑不完 → 超时/排队。
+        #
+        #   修法（两层兜底，都取**真实数据**，绝不拍脑袋给 1）：
+        #     ① postCost 有该帖 → 用它（prefetch 实测，最准）
+        #     ② 没有 → 用 unionMeta 的 `imgTotal`（源站列表行给的正文图数）
+        #        再叠加回复图估计（回复数 × 每回复图系数）
+        #     ③ 连 imgTotal 都没有 → 用本片历史均值；仍无 → 保守给 8 张
+        #        （dahkg 实测均值：1297 图 / 82 帖 ≈ 15.8 张/帖，8 是保守下界）
+        _meta = (plan.get("scan") or {}).get("unionMeta") or {}
+        # 本片有真实数据时的均值（用于兜底，避免逐帖拍 1）
+        _known = [
+            int((post_cost.get(str(a)) or {}).get("count") or 0)
+            for a in planned_ids
+            if isinstance(post_cost.get(str(a)), dict)
+            and int((post_cost.get(str(a)) or {}).get("count") or 0) > 0
+        ]
+        _avg_known = (sum(_known) / len(_known)) if _known else 0.0
         cost: dict[int, int] = {}
         for aid in planned_ids:
-            info = post_cost.get(str(aid)) or {}
-            cost[aid] = int(info.get("count") or 1) if isinstance(info, dict) else 1
+            info = post_cost.get(str(aid))
+            if isinstance(info, dict) and int(info.get("count") or 0) > 0:
+                cost[aid] = int(info.get("count") or 0)
+                continue
+            # ② 源站列表行的 imgTotal（正文图）+ 回复图估计
+            _row = _meta.get(str(aid)) or {}
+            _it = int(_row.get("imgTotal") or 0)
+            _rp = int(_row.get("replyPoint") or 0)
+            _est = _it + int(round(_rp * _REPLY_IMG_PER_REPLY))
+            if _est > 0:
+                cost[aid] = _est
+                continue
+            # ③ 本片历史均值 / 保守下界
+            cost[aid] = max(1, int(round(_avg_known))) if _avg_known > 0 else 8
         total_imgs = sum(cost.values())
 
         # 缓存可能分布在两处（见 budget.count_cached_ocr_unique 的说明）：
@@ -3391,9 +3438,40 @@ def do_shard(args) -> int:
                 f"保留 unfinished 交 merge/下一轮补抓：{sorted(rest_ids)[:8]}"
             )
 
+    # ⚠ 2026-12-02 根因修复（日志口径错误，误导排查）：
+    #   `sink["imagesPicked"]` 是 `_item_image_weight` 之和，单位是「秒 × 10」
+    #   （见 _item_image_weight 的 docstring），**不是图片张数**。
+    #   但下面那行日志一直写成「本片负责 N 帖 / M 图」，
+    #   实测 12-02 12:00 dahkg#4 打成「本片 82 图」，而实际处理了 1297 张
+    #   （新识别 1021 + 缓存命中 276）—— 差 15.8 倍，让排查方向完全跑偏。
+    #   现在：优先用计划里的真实图数（postCost/imgTotal 兜底后的 total_imgs），
+    #        没有就如实标注「权重」，绝不把权重冒充图数。
+    _real_imgs = None
+    try:
+        _pc = (plan.get("postCost") or {})
+        _acc = 0
+        _have = 0
+        for _aid in (sink.get("pickedIds") or []):
+            _v = _pc.get(str(_aid)) or {}
+            _n = int(_v.get("count") or 0) if isinstance(_v, dict) else 0
+            if _n > 0:
+                _acc += _n
+                _have += 1
+        if _have:
+            _real_imgs = _acc
+    except Exception:  # noqa: BLE001 - 只是日志口径，绝不能影响主流程
+        _real_imgs = None
+    if _real_imgs is not None:
+        _img_text = f"{_real_imgs} 图（postCost 实测）"
+    else:
+        _img_text = (
+            f"权重 {sink.get('imagesPicked', 0)}"
+            f"（单位秒×10，非图数；prefetch 未取到真实图数）"
+        )
     log(
-        f"[shard] {source} 本片：源站本期共 {sink.get('total', 0)} 帖 / {sink.get('imagesTotal', 0)} 图，"
-        f"本片负责 {sink.get('picked', 0)} 帖 / {sink.get('imagesPicked', 0)} 图"
+        f"[shard] {source} 本片：源站本期共 {sink.get('total', 0)} 帖 / "
+        f"{sink.get('imagesTotal', 0)} 权重，"
+        f"本片负责 {sink.get('picked', 0)} 帖 / {_img_text}"
         f"（模式={sink.get('mode', '?')}）；模块退出码={code}"
     )
 
