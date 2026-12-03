@@ -146,6 +146,8 @@ def main(argv: list[str]) -> int:
                          "每片只读自己的 key，所以必须每片都给全量）")
     ap.add_argument("--recent", type=int, default=12, help="取最近几个产物")
     ap.add_argument("--out", required=True, help="输出根目录（其下生成 sh0/sh1/...）")
+    ap.add_argument("--only-shard", type=int, default=-1,
+                    help="只生成指定片号（云端并行时用，避免每 job 复制 N 份）")
     args = ap.parse_args(argv)
 
     store = Path(args.store)
@@ -196,10 +198,15 @@ def main(argv: list[str]) -> int:
     #      体积代价：N × 单份大小（实测 12 个产物 ≈ 96MB × 8 片 ≈ 770MB，10GB 内可接受）。
     src_ocr = base / "ocr"
     n_files = len(list(src_ocr.glob("*.json"))) if src_ocr.exists() else 0
-    print(f"[rebuild] 批量目录共 {n_files} 个缓存文件，复制到 {args.shards} 片…")
+    if args.only_shard >= 0:
+        shard_ids = [args.only_shard]
+        print(f"[rebuild] 只生成 sh{args.only_shard}（云端并行模式）")
+    else:
+        shard_ids = list(range(max(1, args.shards)))
+        print(f"[rebuild] 批量目录共 {n_files} 个缓存文件，复制到 {len(shard_ids)} 片…")
     import shutil
 
-    for si in range(max(1, args.shards)):
+    for si in shard_ids:
         dst = out_root / f"sh{si}" / "ocr"
         dst.mkdir(parents=True, exist_ok=True)
         if not src_ocr.exists():
@@ -216,7 +223,7 @@ def main(argv: list[str]) -> int:
         f"[rebuild] 完成：读取 {grand['total']} 条，写入 {grand['written']} 条"
         f"（跳过 sha={grand['skip_sha']} status={grand['skip_status']} 已存在={grand['skip_exists']}）"
     )
-    print(f"[rebuild] 每片 {n_files} 个文件，共 {max(1, args.shards)} 片")
+    print(f"[rebuild] 每片 {n_files} 个文件，共生成 {len(shard_ids)} 片")
     return 0
 
 

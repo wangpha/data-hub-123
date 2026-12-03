@@ -280,12 +280,10 @@ jobs:
           for d in work/ocr-rebuild/sh*; do
             [ -d "$d/ocr" ] && echo "$d: $(ls "$d/ocr" 2>/dev/null | wc -l) 个"
           done
-      - name: 上传各片缓存
-        uses: actions/upload-artifact@v4
-        with:
-          name: rebuilt-${{ matrix.source }}-${{ github.run_id }}
-          path: repo/work/ocr-rebuild
-          retention-days: 3
+      # ⚠ 2026-12-03 根因修正：不能用 upload-artifact 传 10 万个小文件
+      #   实测：FATAL ERROR: Ineffective mark-compacts near heap limit
+      #   Allocation failed - JavaScript heap out of memory（打包 109603 个文件时）
+      #   改为：每个分片 job 直接调 actions/cache/save 写自己那份。
 
   # 把重建结果按「分片 cache key」写回 actions/cache。
   # 分片的 restore-keys 是 ocr-pool-{源}-sh{片}-v6-，所以这里必须用同一前缀。
@@ -294,7 +292,7 @@ jobs:
     needs: [rebuild_cache]
     if: github.event.inputs.rebuild_cache == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -317,15 +315,42 @@ jobs:
           - { source: tuku, shard: 2 }
           - { source: tuku, shard: 3 }
     steps:
-      - name: 下载重建产物
-        uses: actions/download-artifact@v4
+      - name: 检出代码
+        uses: actions/checkout@v4
         with:
-          name: rebuilt-${{ matrix.source }}-${{ github.run_id }}
-          path: ocr-rebuild
+          path: repo
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: 检出私有数据仓（读产物）
+        uses: actions/checkout@v4
+        with:
+          repository: wangpha/liuhe-data
+          token: ${{ secrets.LIUHE_DATA_TOKEN }}
+          path: repo/work/store
+          fetch-depth: 1
+      - name: 安装依赖
+        working-directory: repo
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r cloud/requirements.txt
+      - name: 重建本片缓存
+        working-directory: repo
+        run: |
+          set -o pipefail
+          python -m cloud._rebuild_cache \
+            --store work/store \
+            --source "${{ matrix.source }}" \
+            --only-shard ${{ matrix.shard }} \
+            --recent 12 \
+            --out work/ocr-rebuild 2>&1 | tee "work/rebuild_${{ matrix.source }}_${{ matrix.shard }}.log"
+          echo "--- 本片文件数 ---"
+          ls "work/ocr-rebuild/sh${{ matrix.shard }}/ocr" 2>/dev/null | wc -l
       - name: 写回本片缓存
         uses: actions/cache/save@v4
         with:
-          path: ocr-rebuild/sh${{ matrix.shard }}
+          path: repo/work/ocr-rebuild/sh${{ matrix.shard }}
           key: ocr-pool-${{ matrix.source }}-sh${{ matrix.shard }}-v6-rebuild${{ github.run_id }}
 
   gate:
