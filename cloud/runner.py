@@ -423,6 +423,18 @@ def _prefetch_post_costs(
                             for u in str((_sub or {}).get("img") or "").split(",")
                             if u.strip()
                         ]
+                # ⚠ 2026-12-03 根因修复（run 47081625927 / 18:00 档实测）：
+                #   `[plan] ❌ 作者字段缺失：1/957 帖取不到作者（字段名应为 'senderId'）`
+                #   → 整轮 957 帖作废。
+                #   实测那帖（1556783）：fetch_detail 返回了 senderId='886468'，
+                #   但本分支的 return dict **根本没提取 senderId** → prefetch 拿到了作者却丢了。
+                #   （上一轮只给 aocai 加了，dahkg/tuku 漏了 —— 同一类坑。）
+                _snd_dahkg = ""
+                for _k in ("senderId", "userid", "userId", "nickname"):
+                    _v = (detail or {}).get(_k)
+                    if _v not in (None, "", "None", "null"):
+                        _snd_dahkg = str(_v)
+                        break
                 return aid, {
                     "count": len(urls),
                     "detArea": sum(_det_input_area(u) for u in urls),
@@ -432,6 +444,8 @@ def _prefetch_post_costs(
                     "bodyUrls": _body_urls,
                     "replyUrls": _reply_urls,
                     "imgCount": len(_body_urls) + len(_reply_urls),
+                    # 2026-12-03：作者（详情里有就取，供 plan 回填 union_meta）
+                    "senderId": _snd_dahkg,
                     # 【内容指纹】零额外请求：详情和回复都已经抓在手里了（用户第四节）
                     **_post_content_hashes(detail, reps),
                 }, ""
@@ -616,6 +630,15 @@ def _prefetch_post_costs(
                     int((raw or {}).get("replyPoint") or 0),
                 )
                 urls += _reply_urls
+                # ⚠ 2026-12-03 根因修复：tuku 分支同样没提取作者（与 dahkg 同类坑）。
+                #   tuku 的作者可能在 raw 或详情里，按 SOURCE_USER_KEYS["tuku"] 的顺序取。
+                # tuku 分支只有 raw（无 detail 变量），所以只从 raw 取。
+                _snd_tuku = ""
+                for _k in ("userid", "userId", "senderId", "username", "nickname"):
+                    _v = (raw or {}).get(_k) if isinstance(raw, dict) else None
+                    if _v not in (None, "", "None", "null"):
+                        _snd_tuku = str(_v)
+                        break
                 return aid, {
                     "count": len(urls),
                     "detArea": sum(_det_input_area(u) for u in urls),
@@ -624,6 +647,7 @@ def _prefetch_post_costs(
                     "bodyUrls": _body_urls,
                     "replyUrls": _reply_urls,
                     "imgCount": len(_body_urls) + len(_reply_urls),
+                    "senderId": _snd_tuku,
                     **_post_content_hashes(raw or {}, []),
                 }, ""
         except Exception as exc:  # noqa: BLE001 - 预抓失败不算致命，后面有兜底

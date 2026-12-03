@@ -796,9 +796,17 @@ jobs:
           # ⚠ 2026-12-02 二次修正：期号用**短期号**（如 337），不是完整期号 2026337。
           #   实测：完整期号会使前缀与旧条目完全不同 → 跨期复用全丢（已实测「缓存池 0 条」）。
           #   用短期号 + 保留 v4 前缀兜底 → 同期共享 + 跨期复用两不误。
-          key: ocr-pool-dahkg-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period_short }}
+          # ⚠⚠ 2026-12-03 二次根因修正（上一版「固定 key」是致命错误）：
+          #   GitHub Actions 语义：key 已存在 → **save 被拒绝**。
+          #   我把 key 改成「固定期号」后：同期第一次 run 创建小条目（仅 120 条），
+          #   后续 run 新 OCR 结果**存不进去**；而 restore-keys 先命中这个小条目
+          #   → 把 31284 条的大缓存遮蔽了 → 命中率仅 16.5%（实测）。
+          #   正确设计：key 必须**每次唯一**（才能 save），
+          #   重复累积靠「清理保留最新 2 个」限制（每组恒定 2 个）。
+          #   restore-keys 按「新→旧」降序保证总命中最新完整那个。
+          key: ocr-pool-dahkg-sh${{ matrix.shard }}-v6-${{ github.run_id }}
           restore-keys: |
-            ocr-pool-dahkg-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period_short }}
+            ocr-pool-dahkg-sh${{ matrix.shard }}-v6-
             ocr-pool-dahkg-sh${{ matrix.shard }}-v5-
             ocr-pool-dahkg-sh${{ matrix.shard }}-v4-
       - name: 把两层缓存铺回各 .cache 目录
@@ -884,9 +892,12 @@ jobs:
           gh api "repos/$REPO/actions/caches?per_page=100" --paginate             --jq ".actions_caches[] | select(.key | startswith(\"$GROUP_PREFIX\")) | [.id, .key, .created_at] | @tsv"             > /tmp/caches.tsv 2>/dev/null || true
           total=$(wc -l < /tmp/caches.tsv 2>/dev/null || echo 0)
           echo "本组共 $total 个条目（前缀 $GROUP_PREFIX）"
-          # 保留最新 2 个（tsv 已按 created_at 降序），其余删除
-          if [ "$total" -gt 2 ]; then
-            tail -n +3 /tmp/caches.tsv | while IFS=$'	' read -r cid ckey cts; do
+          # ⚠ 关键：本步骤运行在 actions/cache 的 **post-job save 之前**，
+          #   所以此刻看到的都是「旧条目」。保留最新 1 个旧条目，
+          #   等 post-job save 完成后，本组恰好 2 个（本轮新 + 上轮旧）。
+          #   若保留 2 个旧的，加上本轮就变 3 个 → 每轮多存一份。
+          if [ "$total" -gt 1 ]; then
+            tail -n +2 /tmp/caches.tsv | while IFS=$'	' read -r cid ckey cts; do
               [ -z "$cid" ] && continue
               echo "  删除旧条目 $ckey ($cts)"
               gh api -X DELETE "repos/$REPO/actions/caches/$cid" 2>/dev/null || true
@@ -912,9 +923,12 @@ jobs:
           gh api "repos/$REPO/actions/caches?per_page=100" --paginate             --jq ".actions_caches[] | select(.key | startswith(\"$GROUP_PREFIX\")) | [.id, .key, .created_at] | @tsv"             > /tmp/caches.tsv 2>/dev/null || true
           total=$(wc -l < /tmp/caches.tsv 2>/dev/null || echo 0)
           echo "本组共 $total 个条目（前缀 $GROUP_PREFIX）"
-          # 保留最新 2 个（tsv 已按 created_at 降序），其余删除
-          if [ "$total" -gt 2 ]; then
-            tail -n +3 /tmp/caches.tsv | while IFS=$'	' read -r cid ckey cts; do
+          # ⚠ 关键：本步骤运行在 actions/cache 的 **post-job save 之前**，
+          #   所以此刻看到的都是「旧条目」。保留最新 1 个旧条目，
+          #   等 post-job save 完成后，本组恰好 2 个（本轮新 + 上轮旧）。
+          #   若保留 2 个旧的，加上本轮就变 3 个 → 每轮多存一份。
+          if [ "$total" -gt 1 ]; then
+            tail -n +2 /tmp/caches.tsv | while IFS=$'	' read -r cid ckey cts; do
               [ -z "$cid" ] && continue
               echo "  删除旧条目 $ckey ($cts)"
               gh api -X DELETE "repos/$REPO/actions/caches/$cid" 2>/dev/null || true
@@ -940,9 +954,12 @@ jobs:
           gh api "repos/$REPO/actions/caches?per_page=100" --paginate             --jq ".actions_caches[] | select(.key | startswith(\"$GROUP_PREFIX\")) | [.id, .key, .created_at] | @tsv"             > /tmp/caches.tsv 2>/dev/null || true
           total=$(wc -l < /tmp/caches.tsv 2>/dev/null || echo 0)
           echo "本组共 $total 个条目（前缀 $GROUP_PREFIX）"
-          # 保留最新 2 个（tsv 已按 created_at 降序），其余删除
-          if [ "$total" -gt 2 ]; then
-            tail -n +3 /tmp/caches.tsv | while IFS=$'	' read -r cid ckey cts; do
+          # ⚠ 关键：本步骤运行在 actions/cache 的 **post-job save 之前**，
+          #   所以此刻看到的都是「旧条目」。保留最新 1 个旧条目，
+          #   等 post-job save 完成后，本组恰好 2 个（本轮新 + 上轮旧）。
+          #   若保留 2 个旧的，加上本轮就变 3 个 → 每轮多存一份。
+          if [ "$total" -gt 1 ]; then
+            tail -n +2 /tmp/caches.tsv | while IFS=$'	' read -r cid ckey cts; do
               [ -z "$cid" ] && continue
               echo "  删除旧条目 $ckey ($cts)"
               gh api -X DELETE "repos/$REPO/actions/caches/$cid" 2>/dev/null || true
@@ -1127,9 +1144,17 @@ jobs:
           # ⚠ 2026-12-02 二次修正：期号用**短期号**（如 337），不是完整期号 2026337。
           #   实测：完整期号会使前缀与旧条目完全不同 → 跨期复用全丢（已实测「缓存池 0 条」）。
           #   用短期号 + 保留 v4 前缀兜底 → 同期共享 + 跨期复用两不误。
-          key: ocr-pool-aocai-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period_short }}
+          # ⚠⚠ 2026-12-03 二次根因修正（上一版「固定 key」是致命错误）：
+          #   GitHub Actions 语义：key 已存在 → **save 被拒绝**。
+          #   我把 key 改成「固定期号」后：同期第一次 run 创建小条目（仅 120 条），
+          #   后续 run 新 OCR 结果**存不进去**；而 restore-keys 先命中这个小条目
+          #   → 把 31284 条的大缓存遮蔽了 → 命中率仅 16.5%（实测）。
+          #   正确设计：key 必须**每次唯一**（才能 save），
+          #   重复累积靠「清理保留最新 2 个」限制（每组恒定 2 个）。
+          #   restore-keys 按「新→旧」降序保证总命中最新完整那个。
+          key: ocr-pool-aocai-sh${{ matrix.shard }}-v6-${{ github.run_id }}
           restore-keys: |
-            ocr-pool-aocai-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period_short }}
+            ocr-pool-aocai-sh${{ matrix.shard }}-v6-
             ocr-pool-aocai-sh${{ matrix.shard }}-v5-
             ocr-pool-aocai-sh${{ matrix.shard }}-v4-
       - name: 把两层缓存铺回各 .cache 目录
@@ -1374,9 +1399,17 @@ jobs:
           # ⚠ 2026-12-02 二次修正：期号用**短期号**（如 337），不是完整期号 2026337。
           #   实测：完整期号会使前缀与旧条目完全不同 → 跨期复用全丢（已实测「缓存池 0 条」）。
           #   用短期号 + 保留 v4 前缀兜底 → 同期共享 + 跨期复用两不误。
-          key: ocr-pool-tuku-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period_short }}
+          # ⚠⚠ 2026-12-03 二次根因修正（上一版「固定 key」是致命错误）：
+          #   GitHub Actions 语义：key 已存在 → **save 被拒绝**。
+          #   我把 key 改成「固定期号」后：同期第一次 run 创建小条目（仅 120 条），
+          #   后续 run 新 OCR 结果**存不进去**；而 restore-keys 先命中这个小条目
+          #   → 把 31284 条的大缓存遮蔽了 → 命中率仅 16.5%（实测）。
+          #   正确设计：key 必须**每次唯一**（才能 save），
+          #   重复累积靠「清理保留最新 2 个」限制（每组恒定 2 个）。
+          #   restore-keys 按「新→旧」降序保证总命中最新完整那个。
+          key: ocr-pool-tuku-sh${{ matrix.shard }}-v6-${{ github.run_id }}
           restore-keys: |
-            ocr-pool-tuku-sh${{ matrix.shard }}-v5-p${{ steps.period.outputs.period_short }}
+            ocr-pool-tuku-sh${{ matrix.shard }}-v6-
             ocr-pool-tuku-sh${{ matrix.shard }}-v5-
             ocr-pool-tuku-sh${{ matrix.shard }}-v4-
       - name: 把两层缓存铺回各 .cache 目录
