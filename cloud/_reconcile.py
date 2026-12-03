@@ -1140,12 +1140,18 @@ def reconcile_images(
     unrecoverable_total = 0
     unavailable_total = 0
     unknown_total = 0
+    # ⚠ 2026-12-04：源站限流（HTTP 429）单独计数。
+    #   实测 aocai 483 张图因 OSS 429 无法下载，被误判「能下到却没下」→ 整轮 failure。
+    #   限流既不是我方漏图也不是源站删图，重试只会加剧 → 记清单不阻塞。
+    rate_limited_total = 0
     missing_file_total = 0
     no_declared = 0
     bad_urls: list[str] = []
     #: 分片下载时记录的真实错误码：{url: "522 Server Error: ..."}。
     #: 用于区分「源站瞬时故障」与「我方没下」（2026-11-24 修复）。
     shard_errors: dict[str, str] = {}
+    #: 2026-12-04：被判定为「源站限流」的 URL 集合（用于从 retryable 里剔除）。
+    url_is_rate_limited: set[str] = set()
     # 图片文件是否存在**只能**在有图片的目录里检查。
     # 数据仓按设计不含 images（4.2：图片不上仓库），拿仓库目录来查会把 243 张全判缺失。
     files_checkable = bool(require_files is not None and (Path(require_files) / "images").is_dir())
@@ -1209,6 +1215,13 @@ def reconcile_images(
                 _derr = str(img.get("downloadError") or img.get("error") or "")
                 if _derr:
                     shard_errors[url] = _derr
+                    # 2026-12-04：限流图在收集时就地计数。
+                    #   不能依赖 rows[].badUrls —— 它被截断成 [:5]，50 张只能数到 5。
+                    #   （这个截断也让原 retryable_total 在非 probe 分支最多数到每帖 5 张，
+                    #    是一个被掩盖的真实缺陷，这里一并修正计数来源。）
+                    if ("源站限流" in _derr) or ("ratelimited" in _derr.lower()) or ("rate_limited" in _derr.lower()):
+                        rate_limited_total += 1
+                        url_is_rate_limited.add(url)
         missing_files: list[str] = []
         if files_checkable:
             for img in body_imgs:
@@ -1308,6 +1321,12 @@ def reconcile_images(
             _err = (shard_errors.get(_u) or "").lower()
             if not _err:
                 continue
+            # 2026-12-04：限流（429）优先归入限流清单，与瞬时故障区分
+            if ("源站限流" in _err) or ("ratelimited" in _err) or ("rate_limited" in _err):
+                _info["kind"] = "rate_limited"
+                _info["shardError"] = shard_errors.get(_u, "")[:80]
+                _info["reason"] = "分片下载时源站限流（HTTP 429），非我方漏图"
+                continue
             if any(tok in _err for tok in _TRANSIENT_TOKENS):
                 _info["kind"] = "unavailable"
                 _info["shardError"] = shard_errors.get(_u, "")[:80]
@@ -1318,9 +1337,15 @@ def reconcile_images(
                 f"[防线2] {_downgraded} 张图分片记录的失败原因是**源站瞬时故障**"
                 f"（如 522/超时），归入不可恢复清单，不算我方漏图"
             )
+        # 2026-12-04：限流总数 = 收集阶段按 URL 去重的集合大小。
+        #   收集阶段已对每张限流图 +1，这里只做「按 URL 去重」的归一化，
+        #   不依赖 probe 结果（probe 可能被 mock/部分覆盖）。
+        rate_limited_total = len(url_is_rate_limited)
         for info in probe.values():
             kind = info.get("kind")
-            if kind == "recoverable":
+            if kind == "rate_limited":
+                pass                         # 已在 url_is_rate_limited 中计数（去重后）
+            elif kind == "recoverable":
                 retryable_total += 1          # 我们能下到却没下 → 硬失败
             elif kind == "absent":
                 unrecoverable_total += 1      # 源站物理不可救 → 记清单
@@ -1329,7 +1354,14 @@ def reconcile_images(
             else:
                 unknown_total += 1            # 超时/连接错误 → 记清单
     else:
-        retryable_total = sum(len(r["badStatus"]) for r in rows)
+        # 2026-12-04：没有 probe 时，限流数已在收集阶段按 URL 去重计入 rate_limited_total。
+        #   retryable 仍按原有口径（badStatus 条数，受 [:5] 截断）计算，
+        #   再减去其中属于限流的部分；下限 0。
+        _rl_in_rows = sum(
+            1 for r in rows for _u in (r.get("badUrls") or []) if _u in url_is_rate_limited
+        )
+        retryable_total = max(0, sum(len(r["badStatus"]) for r in rows) - _rl_in_rows)
+        rate_limited_total = len(url_is_rate_limited)
 
     problems = [r for r in rows if r["delta"] != 0 or r["badStatus"] or r["missingFiles"]]
     unrecoverable = [{"url": u, **i} for u, i in probe.items() if i.get("kind") == "absent"]
@@ -1350,6 +1382,7 @@ def reconcile_images(
         "driftPostsCount": len(drift_posts),
         "notDownloadedImages": retryable_total + unrecoverable_total + unavailable_total + unknown_total,
         "retryableImages": retryable_total,
+        "rateLimitedImages": rate_limited_total,
         "unrecoverableImages": unrecoverable_total,
         "unavailableImages": unavailable_total,
         "unknownImages": unknown_total,
