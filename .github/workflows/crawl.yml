@@ -50,6 +50,17 @@ on:
         required: false
         default: "0"
         type: string
+      rebuild_cache:
+        # ⚠ 2026-12-03：从已发布产物重建 OCR 缓存池（一次性恢复）。
+        #   背景：2026-12-02 的缓存清理把 4 天累积的 938 条目 / 9.99 GB 删到 0，
+        #   之后每档只能净增约 236 条，而每期有 12000+ 张图
+        #   → 命中率 75% → 16%，本片耗时 501s → 1043s（2.08 倍）。
+        #   本开关 = true 时：下载最近 N 个产物的 ocr.json，
+        #   按 sha256 重建缓存条目（内容寻址，命中判据不变）。
+        description: "从已发布产物重建 OCR 缓存池（一次性恢复，不采集）"
+        required: false
+        default: false
+        type: boolean
       no_shard:
         description: "跳过所有分片，只让 merge 全量跑（第5道：分片版 vs 不分片版对照）"
         required: false
@@ -210,6 +221,112 @@ jobs:
   #   cron `7 * * * *` 每小时一次 + 每次轮询 170 分钟 + 内部防重复），
   #   crawl.yml 的所有 job 都是短生命周期（15-25 分钟），run 能正常 completed。
   # ========================================================================
+
+  # ==========================================================================
+  # ⚠ 2026-12-03 新增：从已发布产物重建 OCR 缓存池（一次性恢复）
+  #
+  #   背景：2026-12-02 的缓存清理把 4 天累积的 938 条目 / 9.99 GB 删到 0。
+  #   之后每档只能净增约 236 条，而每期有 12000+ 张图
+  #   → OCR 命中率 75% → 16%，本片耗时 501s → 1043s（2.08 倍）。
+  #
+  #   修法：产物里的 ocr.json 已含 sha256 + evidenceRows，
+  #   可以精确重建缓存条目（缓存键就是内容 sha256，命中判据完全不变）。
+  #   单个产物实测重建 12770 条 / 8.1 MB，12 个产物 ≈ 10 万条。
+  #
+  #   触发：workflow_dispatch 勾选 rebuild_cache=true（不采集、不写数据仓）
+  # ==========================================================================
+  rebuild_cache:
+    name: "重建缓存池 ${{ matrix.source }}"
+    if: github.event.inputs.rebuild_cache == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [dahkg, aocai, tuku]
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: 检出私有数据仓（读产物）
+        uses: actions/checkout@v4
+        with:
+          repository: wangpha/liuhe-data
+          token: ${{ secrets.LIUHE_DATA_TOKEN }}
+          path: repo/work/store
+          # 只需要 data/ 目录，不要拉全部历史（产物很大）
+          fetch-depth: 1
+      - name: 安装依赖
+        working-directory: repo
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r cloud/requirements.txt
+      - name: 从产物重建缓存
+        working-directory: repo
+        run: |
+          set -o pipefail
+          python -m cloud._rebuild_cache \
+            --store work/store \
+            --source "${{ matrix.source }}" \
+            --shards "${{ matrix.source == 'dahkg' && 8 || (matrix.source == 'aocai' && 5 || 4) }}" \
+            --recent 12 \
+            --out work/ocr-rebuild 2>&1 | tee "work/rebuild_${{ matrix.source }}.log"
+          echo "--- 各片文件数 ---"
+          for d in work/ocr-rebuild/sh*; do
+            [ -d "$d/ocr" ] && echo "$d: $(ls "$d/ocr" 2>/dev/null | wc -l) 个"
+          done
+      - name: 上传各片缓存
+        uses: actions/upload-artifact@v4
+        with:
+          name: rebuilt-${{ matrix.source }}-${{ github.run_id }}
+          path: repo/work/ocr-rebuild
+          retention-days: 3
+
+  # 把重建结果按「分片 cache key」写回 actions/cache。
+  # 分片的 restore-keys 是 ocr-pool-{源}-sh{片}-v6-，所以这里必须用同一前缀。
+  rebuild_cache_save:
+    name: "写回缓存 ${{ matrix.source }}#sh${{ matrix.shard }}"
+    needs: [rebuild_cache]
+    if: github.event.inputs.rebuild_cache == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { source: dahkg, shard: 0 }
+          - { source: dahkg, shard: 1 }
+          - { source: dahkg, shard: 2 }
+          - { source: dahkg, shard: 3 }
+          - { source: dahkg, shard: 4 }
+          - { source: dahkg, shard: 5 }
+          - { source: dahkg, shard: 6 }
+          - { source: dahkg, shard: 7 }
+          - { source: aocai, shard: 0 }
+          - { source: aocai, shard: 1 }
+          - { source: aocai, shard: 2 }
+          - { source: aocai, shard: 3 }
+          - { source: aocai, shard: 4 }
+          - { source: tuku, shard: 0 }
+          - { source: tuku, shard: 1 }
+          - { source: tuku, shard: 2 }
+          - { source: tuku, shard: 3 }
+    steps:
+      - name: 下载重建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: rebuilt-${{ matrix.source }}-${{ github.run_id }}
+          path: ocr-rebuild
+      - name: 写回本片缓存
+        uses: actions/cache/save@v4
+        with:
+          path: ocr-rebuild/sh${{ matrix.shard }}
+          key: ocr-pool-${{ matrix.source }}-sh${{ matrix.shard }}-v6-rebuild${{ github.run_id }}
 
   gate:
     name: "JobG 定时闸门"
