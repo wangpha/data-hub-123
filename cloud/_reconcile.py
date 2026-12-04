@@ -5,12 +5,99 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
+import socket
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from ._period import normalize_period
+
+
+# ---------------------------------------------------------------------------
+# 源站图片求证的安全边界（防 SSRF）
+# ---------------------------------------------------------------------------
+#: 允许求证的图床域名后缀。probe 的 url 来自我们自己抓取的产物（源站图片地址），
+#: 不是外部输入；这里显式收敛攻击面：只允许这些源站域名。
+#: 可用环境变量 QODE_PROBE_ALLOWED_HOSTS 追加（逗号分隔）。
+_PROBE_ALLOWED_HOST_SUFFIXES = (
+    "53040qq.com",          # dahkg 图床（走 Cloudflare）
+    "aliyuncs.com",         # aocai OSS 图床
+    "mnvtp.com",            # aocai 备用图床
+    "49tuku.com",           # tuku 图床
+)
+
+
+def _probe_host_allowed(host: str) -> bool:
+    h = (host or "").lower().strip(".")
+    if not h:
+        return False
+    extra = tuple(
+        x.strip().lower()
+        for x in os.environ.get("QODE_PROBE_ALLOWED_HOSTS", "").split(",")
+        if x.strip()
+    )
+    for suffix in _PROBE_ALLOWED_HOST_SUFFIXES + extra:
+        if h == suffix or h.endswith("." + suffix):
+            return True
+    return False
+
+
+def _probe_ip_is_public(ip_text: str) -> bool:
+    """拒绝私网/环回/链路本地/保留/组播/未指定地址（IPv4 与 IPv6 都覆盖）。"""
+    try:
+        ip = ipaddress.ip_address(ip_text)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped:
+        ip = mapped
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def safe_probe_url(url: str) -> tuple[bool, str]:
+    """校验求证 URL 是否允许发起请求。
+
+    三重校验（任一不通过即拒绝，调用方如实记为 unknown、不阻塞）：
+      ① 协议只允许 http/https
+      ② host 必须命中源站域名白名单
+      ③ 解析出的**每一条** A/AAAA 记录都必须是公网地址
+         （任何一条落在内网就拒绝 → 防 DNS rebinding、防打云元数据/本机服务）
+
+    返回 `(allowed, reason)`；allowed=False 时 reason 说明拒绝原因。
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False, "url 解析失败"
+    if parsed.scheme not in ("http", "https"):
+        return False, f"协议不允许：{parsed.scheme or '(空)'}"
+    host = (parsed.hostname or "").strip().lower()
+    if not _probe_host_allowed(host):
+        return False, f"非源站域名：{parsed.netloc or '(空)'}"
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except (OSError, ValueError) as exc:
+        return False, f"域名解析失败：{type(exc).__name__}: {exc}"
+    addrs = {info[4][0] for info in infos if info and info[4]}
+    if not addrs:
+        return False, "域名无解析结果"
+    blocked = sorted(a for a in addrs if not _probe_ip_is_public(a))
+    if blocked:
+        return False, f"解析到非公网地址：{blocked[:3]}"
+    return True, ""
 
 
 # ---------------------------------------------------------------------------
@@ -855,9 +942,20 @@ def probe_image_urls(
         """求证单张图（并发执行体）。"""
         verdict = "unknown"
         detail: dict = {}
+        # ⚠ 2026-12-05 安全边界：url 来自产物里的源站图片地址（非外部输入），
+        #   但仍在发起请求前做协议 + 域名白名单 + 解析后 IP 边界三重校验
+        #   （见 safe_probe_url）。不通过则如实记 unknown，不请求、不阻塞。
+        _allowed, _why = safe_probe_url(url)
+        if not _allowed:
+            result[url] = {"verdict": "unknown", "detail": {"error": f"拒绝求证：{_why}"}}
+            return
         for attempt in range(1, attempts + 1):
             try:
-                resp = requests.get(url, timeout=timeout, headers={"Range": "bytes=0-2047"}, stream=True)
+                # allow_redirects=False：重定向可能指向内网（SSRF 经典绕过）
+                resp = requests.get(
+                    url, timeout=timeout, headers={"Range": "bytes=0-2047"},
+                    stream=True, allow_redirects=False,
+                )
                 code = resp.status_code
                 got = 0
                 try:
