@@ -182,3 +182,66 @@ for t in 719 720 749 750 1189 1190 1219 1220 1239 1240 1269 1270; do hit "$t" ||
         1239: "-", 1240: "20:40", 1269: "20:40", 1270: "-",
     }
     assert got == expect, f"窗口判定不符：{got}"
+
+
+# ---------------------------------------------------------------- 端到端
+def test_publish_accepts_new_slot_end_to_end(tmp_path):
+    """端到端：publish() 必须把 19:50 写进 completedSlots（修复前会被白名单拒掉）。
+
+    这是「改档位会修一个坏一个」的直接证据：白名单不同源 → 新档位 publish
+    不记账 → gate 反复补跑。本测试用真实产物目录跑完整 publish()。
+    """
+    import json
+    import os as _os
+
+    sys.path.insert(0, str(_REPO))
+    import cloud.publish_store as ps
+
+    def _run(tag: str, slot: str, env_val):
+        tmp = Path(tmp_path) / f"case_{tag}"
+        store = tmp / "store"; store.mkdir(parents=True)
+        incoming = tmp / "incoming"; incoming.mkdir()
+        pdir = incoming / "products-dahkg" / "大港澳" / "澳门_2026_339期"
+        pdir.mkdir(parents=True)
+        (pdir / "posts.json").write_text(json.dumps([{"articleId": 1}]), encoding="utf-8")
+        (store / "manifest.json").write_text(
+            json.dumps({"generatedAt": "x",
+                        "completedSlots": {"date": ps._beijing_ymd(), "slots": []}}),
+            encoding="utf-8",
+        )
+        if env_val is None:
+            _os.environ.pop("LIUHE_SLOTS", None)
+        else:
+            _os.environ["LIUHE_SLOTS"] = env_val
+        logs: list[str] = []
+        r = ps.publish(incoming, store, log=logs.append, slot=slot)
+        m = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+        slots = (m.get("completedSlots") or {}).get("slots")
+        return slots, r, logs
+
+    env = " ".join(_EXPECTED)
+
+    # ① 新档位必须写入（修复前这里会被拒 → 无限补跑）
+    slots, r, logs = _run("new", "19:50", env)
+    assert r.get("ok") is True, f"publish 失败：{logs}"
+    assert slots == ["19:50"], f"19:50 必须写入 completedSlots，实际 {slots}；日志={logs}"
+
+    # ② 补跑后缀必须归一化后写入（否则补跑成功的档位永远记不上 → 无限补跑）
+    slots, _, _logs = _run("retry", "19:50(补跑)", env)
+    assert slots == ["19:50"], f"补跑后缀应归一化，实际 {slots}"
+
+    # ③ 旧档位必须被拒（防台账污染）
+    slots, _, _logs = _run("old", "20:10", env)
+    assert slots == [], f"20:10 已不在五档，应被拒，实际 {slots}"
+
+    # ④ manual 必须被拒
+    slots, _, _logs = _run("manual", "manual", env)
+    assert slots == [], f"manual 不应写入，实际 {slots}"
+
+    # ⑤ 20:40 仍正常
+    slots, _, _logs = _run("last", "20:40", env)
+    assert slots == ["20:40"], f"20:40 应写入，实际 {slots}"
+
+    # ⑥ 未设 env 时的兜底白名单也必须认 19:50
+    slots, _, _logs = _run("noenv", "19:50", None)
+    assert slots == ["19:50"], f"无 env 兜底应认 19:50，实际 {slots}"

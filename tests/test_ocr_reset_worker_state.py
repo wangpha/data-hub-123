@@ -22,10 +22,20 @@ Linux 下 `ProcessPoolExecutor` 默认 **fork** → 子进程继承父进程的 
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, r"D:\qode工作区")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# ⚠ 2026-12-05：仓库里 `core/` 只有编译产物（cloud/core/*.pyc），没有 .py 源码；
+#   本测试要 import core.ocr 的**源码**（需读写模块级状态），
+#   所以源码目录回退到工作区 `D:\qode工作区`（那里有 core/*.py）。
+#   只影响「本地跑单测」；云端跑的是 cloud/core/*.pyc，不受影响。
+_WORKSPACE_SRC = Path(r"D:\qode工作区")
+if (_WORKSPACE_SRC / "core" / "ocr.py").exists():
+    sys.path.insert(0, str(_WORKSPACE_SRC))
+else:
+    pytest.skip("找不到 core/ocr.py 源码（仅本地单测需要）", allow_module_level=True)
 
 from core import ocr as ocr_mod  # noqa: E402
 

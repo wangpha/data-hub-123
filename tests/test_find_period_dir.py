@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, r"D:\qode工作区")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cloud.runner import _find_period_dir  # noqa: E402
 

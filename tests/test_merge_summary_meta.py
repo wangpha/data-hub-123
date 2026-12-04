@@ -18,10 +18,11 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, r"D:\qode工作区")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cloud.merge_summary import build_merged_meta, merge_posts  # noqa: E402
 

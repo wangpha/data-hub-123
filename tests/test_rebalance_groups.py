@@ -8,8 +8,9 @@ LPT 按用户分组，单个超大用户不可拆 → 必须在这里按**帖**�
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
-sys.path.insert(0, r"D:\qode工作区")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cloud.runner import _rebalance_groups  # noqa: E402
 
