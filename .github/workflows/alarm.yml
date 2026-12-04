@@ -183,9 +183,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -u
-          # 五档：12:00 / 15:00 / 18:00 / 20:10 / 20:40
+          # 五档：12:00 / 15:00 / 18:00 / 19:50 / 20:40
           # 只在「该分钟的第 0-19 秒」触发，保证每档只触发一次
-          SLOTS="12:00 15:00 18:00 20:10 20:40"
+          # ⚠ 2026-12-05 用户要求：耗时问题彻底修复后把 20:10 提前到 19:50
+          SLOTS="12:00 15:00 18:00 19:50 20:40"
           # 自测模式：test_slot 非空时只用它做档位，运行分钟数也缩短
           TEST_SLOT="${{ github.event.inputs.test_slot }}"
           TEST_MIN="${{ github.event.inputs.test_minutes }}"
