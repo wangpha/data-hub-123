@@ -1758,8 +1758,16 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: repo/work/store/state
+          # ⚠ 2026-12-05 根因修复：`actions/cache/restore@v4` 的 `key` 是**必填**。
+          #   只给 `restore-keys` → 该 step 直接报
+          #     ##[error]Input required and not supplied: key
+          #   而它带 `continue-on-error: true`，错误被吞掉 → 表面成功、实际**从未恢复**。
+          #   实测 12:00/15:00/18:00/20:10/20:40 五个 run 的三份 merge job 全部报这条错，
+          #   即 merge 一直拿不到 prepare 写的 user_shard / 台账。
+          #   修法：`key` 填 prepare 实际 save 的那个 key（crawl.yml:800
+          #   `state-<源>-<run_id>`）→ 命中即精确恢复本轮；未命中再走 restore-keys。
+          key: state-dahkg-${{ github.run_id }}
           restore-keys: |
-            state-dahkg-${{ github.run_id }}
             state-dahkg-
             state-merge-dahkg-
       - name: 下载本源 plan（含内容指纹 + 分片分配）
@@ -1973,8 +1981,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: repo/work/store/state
+          # ⚠ 2026-12-05 根因修复：`key` 必填，缺了 step 直接失败且被
+          #   continue-on-error 吞掉 → merge 的 state 从未恢复（同 merge_dahkg 的说明）。
+          key: state-aocai-${{ github.run_id }}
           restore-keys: |
-            state-aocai-${{ github.run_id }}
             state-aocai-
             state-merge-aocai-
       - name: 下载本源 plan（含内容指纹 + 分片分配）
@@ -2168,8 +2178,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: repo/work/store/state
+          # ⚠ 2026-12-05 根因修复：`key` 必填，缺了 step 直接失败且被
+          #   continue-on-error 吞掉 → merge 的 state 从未恢复（同 merge_dahkg 的说明）。
+          key: state-tuku-${{ github.run_id }}
           restore-keys: |
-            state-tuku-${{ github.run_id }}
             state-tuku-
             state-merge-tuku-
       - name: 下载本源 plan（含内容指纹 + 分片分配）

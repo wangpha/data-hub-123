@@ -2526,17 +2526,38 @@ def _install_sigterm_surrender(work: Path, source: str, shard_index: int,
                 os.makedirs(str(_unf_dir), exist_ok=True)
             except Exception:  # noqa: BLE001 - 已存在或权限问题，交给下面写时暴露
                 pass
+            _unf_path = _unf_dir / f"unfinished_{source}_{shard_index}.json"
+            # ⚠ 2026-12-05 根因修复（run 47336375657 实测：dahkg 缺 46 帖，7+39 精确对账）：
+            #   容量截断（下方 `planned_ids = set(taken)`）会先把 rest_ids 写进 unfinished，
+            #   而 SIGTERM handler 原来拿的是**已被改成 taken** 的 planned_ids，
+            #   于是 handler 一触发就用「已处理的帖」覆盖「未处理的缺口」，把缺口抹掉。
+            #   实测：
+            #     shard#1 容量截断 7 帖 → SIGTERM 覆盖写 131 帖（= taken）
+            #     shard#2 容量截断 39 帖 → SIGTERM 覆盖写 139 帖（= taken）
+            #   7 + 39 = 46 ←→ merge 报「缺失的 46 帖」精确相等。
+            #   merge 读到 356 帖 = 24+131+139+26+7+13+5+11，补抓 86/86 成功的
+            #   正是没被覆盖的 6 片合计 86 帖；被覆盖的两片永远补不到 → 整轮 failure。
+            #
+            #   修法：改成**并集**——读回已有文件的 ids 与新 ids 合并后再写。
+            #   这样无论传进来的是「完整计划」还是「退化路径的空集」，都不会丢缺口；
+            #   多登记的帖由 merge 的 `x not in got_ids` 过滤，不会误补抓。
+            _ids = {int(x) for x in (planned_ids or [])}
+            try:
+                _prev = json.loads(_unf_path.read_text(encoding="utf-8"))
+                _ids |= {int(x) for x in (_prev.get("ids") or [])}
+            except Exception:  # noqa: BLE001 - 无旧文件/解析失败都按无旧记录处理
+                pass
             _guard.save_json(
-                _unf_dir / f"unfinished_{source}_{shard_index}.json",
+                _unf_path,
                 {
                     "source": source,
                     "shard": shard_index,
-                    "ids": sorted(int(x) for x in (planned_ids or [])),
+                    "ids": sorted(_ids),
                     "reason": "SIGTERM（分片预算用完，workflow 的 timeout 触发）",
                     "ts": _beijing_now_iso(),
                 },
             )
-            log(f"[shard] ✅ unfinished 已写（{len(planned_ids or [])} 帖），merge 会补抓")
+            log(f"[shard] ✅ unfinished 已写（{len(_ids)} 帖），merge 会补抓")
         except Exception as exc:  # noqa: BLE001 - 写盘失败也要正常退出
             log(f"[shard] ⚠ 写 unfinished 失败：{type(exc).__name__}: {exc}")
         raise SystemExit(0)          # 正常退出 → 分片判 success
@@ -3210,6 +3231,10 @@ def do_shard(args) -> int:
     rest_ids: list[int] = []
     budget_est: dict = {}
     budget_dec: dict = {}
+    # ⚠ 2026-12-05：容量截断（下方 `planned_ids = set(taken)`）会把 planned_ids 收窄成
+    #   「本片要处理的」，SIGTERM handler 若拿到收窄后的集合，就会把「未处理的缺口」
+    #   覆盖掉（本次 46 帖事故）。这里另存**截断前的完整计划**给 handler 用。
+    _planned_ids_all = set(planned_ids) if planned_ids else set()
 
     # ⚠ 2026-11-23 根因修复（数据完整性专项审计 P0-2/A2）：
     #   分片被 SIGKILL（超出 kill-after）时 SIGTERM handler 不执行 → 无 unfinished 文件，
@@ -3367,7 +3392,9 @@ def do_shard(args) -> int:
             log("[shard] ⚠ 建议：提高缓存命中率（连续跑同期限）> 增加分片数（付费）> 冷启动轮单独放宽时限（需批准）")
 
     # SIGTERM 优雅投降（必须在跑模块**之前**装，handler 里的 planned_ids 用当前值）
-    _install_sigterm_surrender(work, source, shard_index, set(planned_ids or ()), log)
+    # ⚠ 2026-12-05：传 `_planned_ids_all`（容量截断**之前**的完整计划），不是被截断成
+    #   taken 的 `planned_ids`。handler 内部还会与已有 unfinished 文件取并集，双保险。
+    _install_sigterm_surrender(work, source, shard_index, set(_planned_ids_all), log)
 
     argv = ["--out", str(out_root), "--period", str(period)]
     if args.workers:
