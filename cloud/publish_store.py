@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import time
@@ -170,7 +171,18 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "") -> dict:
     #     ② 顺手把台账里已有的非五档条目清掉（治理存量脏数据）
     #   gate 的自愈补跑是「遍历五档、逐个查名字是否在列表里」，
     #   假档位不会被误匹配，但会让「今天跑过哪些档」的记录失真，所以要治。
-    _SLOT_WHITELIST = ("12:00", "15:00", "18:00", "20:10", "20:40")
+    # ⚠ 2026-12-05 根因修复（改档位「修一个坏一个」）：
+    #   这里原来是**硬编码** ("12:00","15:00","18:00","20:10","20:40")。
+    #   把 20:10 改成 19:50 后，publish 会把 slot="19:50" 判为「不在白名单」
+    #   → **不写入 completedSlots** → gate 的自愈补跑认为该档没跑过 → 每轮都补跑
+    #   （重复采集 + 重复 publish，正是「任务重复操作」）。这是不同源缺陷。
+    #   修法：从 workflow 全局 env `LIUHE_SLOTS`（唯一事实源）派生；
+    #   未设置时退回默认值（向后兼容本地/测试）。
+    _slots_env = os.environ.get("LIUHE_SLOTS", "").strip()
+    if _slots_env:
+        _SLOT_WHITELIST = tuple(s for s in _slots_env.split() if s)
+    else:
+        _SLOT_WHITELIST = ("12:00", "15:00", "18:00", "19:50", "20:40")
     # ② 治理存量：清掉历史混入的非五档条目
     _before_clean = len(_slot_list)
     _slot_list = [s for s in _slot_list if str(s) in _SLOT_WHITELIST]

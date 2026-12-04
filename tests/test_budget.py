@@ -55,25 +55,41 @@ def test_hit_rate_full_is_capped_at_history():
 
 
 def test_hit_rate_half():
-    """hit_rate=0.5 → effective = (miss_cost + HIT_COST) / 2。"""
+    """raw_rate=0.5 时的有效命中率 = min(0.5, HIT_RATE_HISTORY)。
+
+    ⚠ 2026-12-05 修正：本测试原来硬编码期望 0.5，但实现在 2026-11-23 已把
+    HIT_RATE_HISTORY 从假设值 0.74 改为**实测值 0.35**（13 片全量核算，
+    真实命中率 34-36%）。`hit_rate = min(raw_rate, hist)` 因此 0.5 → 0.35。
+    测试没跟着改 → CI 长期红 → 掩盖真问题。
+    现在按实现语义断言，不写死数字（hist 再调整时测试自动跟随）。
+    """
     r = estimate_effective_seconds("AMD EPYC 7763", 500, 1000)
-    assert r["hit_rate"] == pytest.approx(0.5)
-    expect = (r["miss_cost"] + HIT_COST) / 2
+    expect_rate = min(0.5, HIT_RATE_HISTORY)
+    assert r["hit_rate"] == pytest.approx(expect_rate)
+    expect = r["miss_cost"] * (1 - expect_rate) + HIT_COST * expect_rate
     assert r["effective"] == pytest.approx(expect, rel=1e-9)
+
+
+def test_hit_rate_below_history_is_not_capped():
+    """raw_rate 低于历史值时不被抬高（min 只封顶、不兜底）。"""
+    r = estimate_effective_seconds("AMD EPYC 7763", 100, 1000)   # raw=0.1
+    assert r["hit_rate"] == pytest.approx(0.1)
 
 
 # ============================================================
 # ② miss_cost 从 E2E 表反推
 # ============================================================
 def test_miss_cost_backcalc_from_e2e():
-    """AMD 7763 的 E2E 表值 1.04 + 历史命中率 0.74 → miss_cost ≈ 3.99。
+    """miss_cost 必须与 HIT_RATE_HISTORY 一致地反推。
 
     反推式：miss = (e2e - hist×hit_cost) / (1 - hist)
-            = (1.04 - 0.74×0.005) / 0.26 = (1.04 - 0.0037) / 0.26 = 3.9858
+    ⚠ 2026-12-05 修正：原测试把 hist 写死成 0.74（旧假设值），
+    实现已改为实测 0.35。现在用常量计算，避免再次不同步。
     """
     r = estimate_effective_seconds("AMD EPYC 7763", 0, 1000)
     assert r["e2e_history"] == pytest.approx(1.04)
-    assert r["miss_cost"] == pytest.approx(3.9858, abs=0.02)
+    expect = (1.04 - HIT_RATE_HISTORY * HIT_COST) / (1 - HIT_RATE_HISTORY)
+    assert r["miss_cost"] == pytest.approx(expect, abs=0.02)
 
 
 def test_unknown_cpu_uses_default():
@@ -180,13 +196,31 @@ def test_count_cached_ocr(tmp_path: Path):
 
 
 def test_hit_rate_history_constant_is_documented():
-    """条件①：HIT_RATE_HISTORY 是 PENDING 假设值，必须能在模块 docstring 里找到说明。"""
+    """HIT_RATE_HISTORY 必须有说明，且必须是「实测值」而非拍脑袋。
+
+    ⚠ 2026-12-05 修正：原测试断言 `== 0.74`（旧的 PENDING 假设值），
+    但实现已在 2026-11-23 改成实测 0.35（13 片全量核算 34-36%）。
+    测试卡在旧值 → 一直红。
+    现在只断言「有说明 + 在合理区间 + 与文档里的实测口径一致」，
+    不再钉死某个数字（否则每次校准都要改测试，又会不同步）。
+    """
     import cloud.budget as b
 
     doc = (b.__doc__ or "") + (estimate_effective_seconds.__doc__ or "")
-    assert "PENDING" in doc, "docstring 必须标注 HIT_RATE_HISTORY 是待校准假设"
-    assert "循环依赖" in doc, "docstring 必须说明循环依赖"
-    assert HIT_RATE_HISTORY == pytest.approx(0.74)
+    assert "循环依赖" in doc, "docstring 必须说明 HIT_RATE_HISTORY 与 miss_cost 的循环依赖"
+    # 必须记录「实测」口径（0.35 是实测值，不是假设）
+    assert ("实测" in doc) or ("PENDING" in doc), "docstring 必须说明该值来源（实测/待校准）"
+    assert 0.05 <= HIT_RATE_HISTORY <= 0.95, (
+        f"HIT_RATE_HISTORY={HIT_RATE_HISTORY} 超出合理区间"
+    )
+    # 源码里必须有实测依据（不是无注释的魔数）
+    src = Path(b.__file__).read_text(encoding="utf-8")
+    idx = src.find("HIT_RATE_HISTORY: float =")
+    assert idx > 0, "必须能定位 HIT_RATE_HISTORY 定义"
+    head = src[:idx]
+    assert ("实测" in head[-2000:]) or ("PENDING" in head[-2000:]), (
+        "HIT_RATE_HISTORY 定义前必须有来源说明注释"
+    )
 
 # ============================================================
 # ⑥ 跨目录去重统计（2026-11-19 假 0% bug 的回归测试）
