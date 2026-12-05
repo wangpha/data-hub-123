@@ -329,17 +329,38 @@ def _ts_dahkg(raw: dict) -> float:
 # ---------------------------------------------------------------------------
 # 防线 1：49图库（tuku）独立扫描
 # ---------------------------------------------------------------------------
-def _full_image_count(raw: dict) -> int:
+def _full_image_count(raw: dict, item: dict | None = None) -> int:
     """按**采集链路的完整口径**数一张列表行对应的正文图数。
 
-    `core/scraper.py::process_detail` 的图片来自三处（见其 add_image 调用）：
-      ① raw.pictureList / item.pictureList   → source="list.pictureList"
-      ② detail 的 pictureList                → source="detail.picture"
-      ③ description HTML 内嵌 <img>          → source="description.html"  ← 常被漏算
-    这里把它们合并去重后计数，与采集侧产出 `post["images"]` 的条数对齐。
+    ⚠⚠ 2026-12-05 根因修复（今天 19:50 档实测：tuku 声明 398 / 实际 428 /
+       不符 1 → 防线2 不通过 → publish skipped）：
+
+    原实现只读了 3 处，但 `core/scraper.py::process_detail` 实际有 **4 个图源**
+    （逐行核对 process_detail L1307-1340）：
+
+      采集侧（process_detail）                      对账侧（原 _full_image_count）
+      ─────────────────────────────────────────    ─────────────────────────────
+      ① raw["pictureList"]  → detail.pictureList    ✅ 读（但 source 标成 "pictureList"）
+      ② raw["picture"] 单张 → detail.picture        ❌ **漏读** ← 主因
+      ③ item["pictureList"] → list.pictureList      ❌ **漏读**（且仅当①为空时采集侧才用）
+      ④ description HTML    → description.html      ✅ 读
+
+    另外原实现读的 `raw.get("detailPictureList")` **这个字段根本不存在**
+    （采集侧读的是 `raw.get("picture")` 单张），等于白读。
+
+    实测复现（构造 raw 有 5 张 pictureList + 1 张 picture + 2 张 HTML）：
+      采集侧 process_detail = 8 张，原对账侧 = 7 张 → 恒差 1 张/帖。
+    多帖累积后，某帖差值 > 2（漂移阈值）→ 判「不符」→ 整轮失败。
+
+    修法：**逐项对齐 process_detail 的四个图源与它们的启用条件**：
+      · `raw.pictureList` 全部读入
+      · `raw.picture` 单张读入（仅当是 dict）
+      · `item.pictureList` **仅当 ① ② 都没取到图时**才读（与采集侧 `if not images` 一致）
+      · description HTML 始终读入
 
     为什么必须同口径：对账是「声明 vs 实际」，两边口径不同就永远对不上
-    （run 45609945403 实测 tuku：「声明 383 / 实际 406 / 不符 1」→ 合并失败）。
+    （run 45609945403 实测 tuku：「声明 383 / 实际 406 / 不符 1」→ 合并失败；
+      本次 2026-12-05 19:50 档再次复发：声明 398 / 实际 428 / 不符 1）。
 
     ⚠ 去重必须走采集侧的 `add_image`：
       · 它会 `urljoin(BASE + "/", url)` 把相对路径补成绝对 URL
@@ -350,13 +371,15 @@ def _full_image_count(raw: dict) -> int:
     try:
         from core import scraper as _sc
 
+        item = item or {}
         images: list[dict] = []
         seen: set[str] = set()
 
         def _add(url, source: str) -> None:
             _sc.add_image(images, seen, url, source=source)
 
-        # ① 列表行的 pictureList（与 images_from_picture_list 同逻辑，但走 add_image 统一去重）
+        # ① raw["pictureList"] → 采集侧 source="detail.pictureList"
+        #    （原实现把 source 标成 "pictureList"，口径标签也一并纠正）
         pics = raw.get("pictureList")
         if isinstance(pics, list):
             for picture in pics:
@@ -366,22 +389,34 @@ def _full_image_count(raw: dict) -> int:
                     picture.get("pictureUrl")
                     or picture.get("imageUrl")
                     or picture.get("smallPictureUrl"),
-                    "pictureList",
+                    "detail.pictureList",
                 )
-        # ② detail 里可能还有一层 pictureList
-        dpics = raw.get("detailPictureList")
-        if isinstance(dpics, list):
-            for picture in dpics:
-                if not isinstance(picture, dict):
-                    continue
-                _add(
-                    picture.get("pictureUrl")
-                    or picture.get("imageUrl")
-                    or picture.get("smallPictureUrl"),
-                    "detail.picture",
-                )
-        # ③ description HTML 内嵌图（html_to_text 的第二个返回值是 **str 列表**）
-        desc = raw.get("description") or raw.get("content") or ""
+        # ② raw["picture"] 单张 → 采集侧 source="detail.picture"
+        #    ⚠ 这是原实现**完全漏掉**的图源，也是本次「声明 398 / 实际 428」的主因
+        single = raw.get("picture")
+        if isinstance(single, dict):
+            _add(
+                single.get("pictureUrl") or single.get("imageUrl"),
+                "detail.picture",
+            )
+        # ③ item["pictureList"] → 采集侧 source="list.pictureList"
+        #    ⚠ 采集侧有 `if not images:` 守卫：只有 ①② 都没取到图时才用列表行。
+        #       必须完全一致，否则「详情有图 + 列表也有图」时会对账偏大。
+        if not images:
+            ipics = item.get("pictureList")
+            if isinstance(ipics, list):
+                for picture in ipics:
+                    if not isinstance(picture, dict):
+                        continue
+                    _add(
+                        picture.get("pictureUrl")
+                        or picture.get("imageUrl")
+                        or picture.get("smallPictureUrl"),
+                        "list.pictureList",
+                    )
+        # ④ description HTML 内嵌图（采集侧无条件读入；html_to_text 第二返回值是 str 列表）
+        #    采集侧的 description 取值顺序：raw["description"] → item["description"]
+        desc = raw.get("description") or item.get("description") or ""
         if desc:
             _text, html_imgs = _sc.html_to_text(str(desc))
             for image_url in html_imgs or []:
@@ -513,8 +548,13 @@ def independent_scan_tuku(
                         #     ③ description HTML 内嵌 <img>      （source="description.html"）← 最多！
                         #   正文带 HTML 图的帖子 → 采集侧比列表侧多 N 张 →
                         #   对账必然「实际 > 声明」→ 判漏图 → 整轮失败。
-                        #   修法：与采集完全同口径（三来源合并去重）。
-                        "imgTotal": _full_image_count(raw),
+                        #   修法：与采集完全同口径（四来源合并去重）。
+                        # ⚠ 2026-12-05 二次根因修复：原修法只补到 3 处，仍漏
+                        #   `raw["picture"]`（单张）这一源 → 今天 19:50 档复发
+                        #   「声明 398 / 实际 428 / 不符 1」→ publish skipped。
+                        #   现在把 item（列表行本身）也传进去，与 process_detail
+                        #   的 `item.get("pictureList")` 兜底逻辑完全一致。
+                        "imgTotal": _full_image_count(raw, item=raw),
                         "senderId": _sender_of(raw, "tuku"),
                         "commentCount": int(raw.get("commentCount") or 0),
                         "thumbUpCount": int(raw.get("thumbUpCount") or 0),
