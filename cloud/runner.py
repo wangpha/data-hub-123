@@ -400,9 +400,23 @@ def _prefetch_post_costs(
             if source == "dahkg":
                 from core import dahkg
 
-                detail = dahkg.fetch_detail(aid)
-                urls += [u.strip() for u in str(detail.get("img") or "").split(",") if u.strip()]
-                reps = dahkg.fetch_all_replies(aid)
+                # ⚠ 2026-12-05：prefetch 走「轻量重试」（2 次 × 读超时 8s），
+                #   不是采集用的「5 次 × 15s」。原因：今天 20:40 档实测
+                #   `计划 dahkg` 10 分 28 秒、其中 prefetch 1240 帖占 252 秒，
+                #   而同期 tuku 2011 帖只花 28 秒 → dahkg 源站尾部延迟。
+                #   本机实测 P50=0.88s / P90=16.7s / P100=33.4s，
+                #   20% 的慢帖吃掉 80% 时间；16 个 worker 被少数慢帖占满。
+                #
+                #   prefetch 只是**估算工作量**，抓不到有完整兜底
+                #   （postCost → unionMeta.imgTotal → 历史均值 → 保守 8 张），
+                #   不值得为单帖等 40 秒。轻量模式下单帖最坏 ~16s。
+                #
+                #   只包住这两个抓取调用；threading.local 隔离，
+                #   采集/分片/merge/其他源的行为完全不变。
+                with dahkg.light_retry_mode():
+                    detail = dahkg.fetch_detail(aid)
+                    urls += [u.strip() for u in str(detail.get("img") or "").split(",") if u.strip()]
+                    reps = dahkg.fetch_all_replies(aid)
                 body_count = len(urls)
                 for rep in reps:
                     urls += [u.strip() for u in str(rep.get("img") or "").split(",") if u.strip()]
