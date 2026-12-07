@@ -1,4 +1,4 @@
-"""六合采集器 · 云端采集调度入口（GitHub Actions 用）。
+"""123收集 · 云端采集调度入口（GitHub Actions 用）。
 
 四种模式（文档阶段 1.1）：
 
@@ -5843,7 +5843,7 @@ def do_selftest(args) -> int:
 # CLI
 # ---------------------------------------------------------------------------
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="六合采集器 · 云端采集调度器")
+    parser = argparse.ArgumentParser(description="123收集 · 云端采集调度器")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--cleanup", action="store_true", help="清理旧图片 + 轮转产物")
     mode.add_argument("--plan", action="store_true", help="期号校验 + 独立扫描 + 输出计划")
