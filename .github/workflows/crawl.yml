@@ -433,14 +433,18 @@ jobs:
             #   只有 JobC 在跑 = 业务已结束、只是在等下一个档位，不该算并发。
             #   判据：该 run 里存在非 JobC 的 job 且 status != completed。
             RUNNING=0
-            for _rid in $(curl -sS --max-time 30 \
+            # ⚠ 2026-12-07：加 `-L` 跟随重定向。仓库改名后旧名端点返回 301/307，
+            #   不带 -L 会拿到重定向体（JSON 里没有 workflow_runs）→ 误判「无并发」。
+            #   本 run 的 GITHUB_REPOSITORY 是当前名，正常不会触发；
+            #   但兜底一次成本为零，避免下次改名时重演闹钟那种静默失效。
+            for _rid in $(curl -sS -L --max-time 30 \
                   -H "Authorization: Bearer $GH_TOKEN" \
                   -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$REPO_SLUG/actions/workflows/crawl.yml/runs?status=in_progress&per_page=20" \
                   2>/dev/null \
                 | python3 -c "import sys,json;d=json.load(sys.stdin);print(chr(10).join(str(r.get('id')) for r in (d.get('workflow_runs') or []) if str(r.get('id'))!='$SELF_RUN'))" 2>/dev/null || true); do
               # 这个 run 里有没有未完成的 job？（JobC 已于 2026-11-26 移除，无需排除）
-              _ACT=$(curl -sS --max-time 30 \
+              _ACT=$(curl -sS -L --max-time 30 \
                   -H "Authorization: Bearer $GH_TOKEN" \
                   -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$REPO_SLUG/actions/runs/$_rid/jobs?per_page=100" \
