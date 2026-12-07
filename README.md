@@ -1,4 +1,4 @@
-# 六合采集器 · 云端采集（公开仓库）
+# 123收集 · 云端采集（公开仓库）
 
 本仓库只放 **云端采集所需的二进制化核心** 与调度脚本。它每天在 GitHub Actions（免费额度）上
 按当期最新期号抓取三个数据源、跑 OCR、产出结构化数据，再由本地软件增量拉取后生成报表。
@@ -14,7 +14,7 @@ cloud/
   _guard.py        多字段快照（防漏新增内容）+ 乱码扫描
   _cleanup.py      图片 2 天轮转 + 产物 30 期轮转
   audit_logs.py    运行日志零错误审计
-  requirements.txt 依赖（与本地 1.0.128 安装版逐版本对齐）
+  requirements.txt 依赖（与本地安装版逐版本对齐）
   core/            【二进制】采集/OCR/报表核心，sourceless .pyc，无明文源码
 .github/workflows/crawl.yml   采集流水线
 ```
