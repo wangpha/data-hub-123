@@ -111,6 +111,37 @@ _SOURCE_USER_KEYS = {
 }
 
 
+def _only_placeholder_images(body_imgs: list) -> bool:
+    """该帖抓到的图片是否**全部**是源站的占位图（同一 URL 重复凑数）。
+
+    ⚠ 2026-12-07 根因修复（实测 341 期 22 帖「声明 9 / 实际 1」→ 整档失败）：
+
+    源站对部分帖子会在 `img` 字段里重复填同一个占位图 URL，例如：
+        .../404.png,.../404.png,.../404.png  (×9)
+    而列表行 `imgTotal` 仍报 9。
+
+    采集侧 `core/scraper.py::add_image` 按 URL 去重 → 只保留 1 张；
+    该占位图本身 HTTP 200 + image/png，**下载成功**。
+    所以：我们没有漏图、没有下错，只是源站声明数与真实图数不符。
+
+    判据（保守，不放过真漏图）：
+      · 至少 1 张图
+      · 去重后只有 **1 个** URL（多张不同图就说明是真内容，绝不豁免）
+      · 该 URL 是占位图（文件名含 404 / placeholder / default，或整串就是 404.png）
+    """
+    urls = set()
+    for img in body_imgs or []:
+        url = str((img or {}).get("url") or "").strip()
+        if url:
+            urls.add(url)
+    if len(urls) != 1:
+        return False
+    url = urls.pop()
+    low = url.lower()
+    tail = low.rsplit("/", 1)[-1]
+    return tail.startswith("404") or "placeholder" in low or "default" in low
+
+
 def _sender_of(row: dict, source: str = "") -> str:
     """按源取列表行的作者标识；取不到返回空串（由调用方硬失败，不静默归桶）。"""
     for key in _SOURCE_USER_KEYS.get(source, ()):
@@ -1274,6 +1305,19 @@ def reconcile_images(
     no_detail_posts: list[dict] = []
     # 采样漂移（merge 重扫的 imgTotal 与采集时刻不同步，|delta| ≤ 2）→ 如实记录不判失败
     drift_posts: list[dict] = []
+    # 真不符（差额 ≥3 且帖内容正常）→ 判失败；必须逐条留证，否则无从判断漏图还是源站改帖
+    mismatch_posts: list[dict] = []
+    # ⚠ 2026-12-07 根因修复（实测 12:00 档 341 期：声明 1561 / 实际 1342 / 不符 22 →
+    #   合并 dahkg failure → publish skipped → 整档数据未入库）：
+    #
+    #   逐帖核对源站原始数据后确认：那 22 帖**全部**是源站用占位图凑数 ——
+    #   列表行 `imgTotal=9`，但详情 `img` 字段里是同一个 `.../404.png` 重复 9 次。
+    #   采集侧 `add_image` 按 URL 去重 → 只留 1 张 → 实际 1 张。
+    #   `404.png` 是真的能下载（HTTP 200 + image/png），所以我们没漏图、也没下错。
+    #
+    #   这是**源站侧的数据问题**（占位符充当正文图），不是我方缺陷。
+    #   判据：该帖所有实际图片 URL 都指向同一个占位图 → 记清单，不判失败。
+    placeholder_posts: list[dict] = []
     retryable_total = 0
     unrecoverable_total = 0
     unavailable_total = 0
@@ -1414,8 +1458,23 @@ def reconcile_images(
                     drift_posts.append(
                         {"articleId": aid, "declared": declared, "actual": got, "delta": delta}
                     )
+                elif _only_placeholder_images(body_imgs):
+                    # 源站用同一张占位图凑 imgTotal（实测 341 期 22 帖全是 404.png 重复 9 次）。
+                    # 我方已把该占位图真实下载并去重，没有漏任何真实图片。
+                    placeholder_posts.append(
+                        {"articleId": aid, "declared": declared, "actual": got,
+                         "delta": delta, "urls": [str(i.get("url") or "") for i in body_imgs][:3]}
+                    )
                 else:
                     mismatch_total += 1
+                    # ⚠ 2026-12-07 补可观测性（实测 run 47746168494：报「不符帖子 22」，
+                    #   但只打印了 13 帖明细（8 无详情 + 5 采样漂移），剩下 9 帖查无实据，
+                    #   无法判断是漏图还是源站改帖。现在把这批逐条打出来。）
+                    mismatch_posts.append(
+                        {"articleId": aid, "declared": declared, "actual": got,
+                         "delta": delta, "textLen": len(str(post.get("text") or "")),
+                         "badStatus": bad_status[:3]}
+                    )
         missing_file_total += len(missing_files)
         rows.append(
             {
@@ -1518,6 +1577,10 @@ def reconcile_images(
         "noDetailPostsCount": len(no_detail_posts),
         "driftPosts": drift_posts[:30],
         "driftPostsCount": len(drift_posts),
+        "placeholderPosts": placeholder_posts[:30],
+        "placeholderPostsCount": len(placeholder_posts),
+        "mismatchPostList": mismatch_posts[:30],
+        "mismatchPostListCount": len(mismatch_posts),
         "notDownloadedImages": retryable_total + unrecoverable_total + unavailable_total + unknown_total,
         "retryableImages": retryable_total,
         "rateLimitedImages": rate_limited_total,

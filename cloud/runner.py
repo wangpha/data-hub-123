@@ -3133,12 +3133,21 @@ def _summarize_shards(work: Path, source: str, log) -> dict:
         stats["ocrHitRateMedian"] = hrs[len(hrs) // 2]
         stats["ocrCacheHitTotal"] = stats["ocrCacheHit"]
         stats["ocrCacheMissTotal"] = stats["ocrCacheMiss"]
+        # ⚠ 措辞修正（2026-12-07）：原来写「缓存命中 56322 / 计划 11424」，
+        #   命中数比计划数大 5 倍，看起来像统计错误。
+        #   实际口径：`ocrCacheHit` 是**整个层2 缓存池的唯一文件数**（跨片/跨源/跨期共享），
+        #   分母 `plannedImages` 是**本片计划图数**。两者不同量纲，相除不是命中率。
+        #   真正的命中率看「各片中位 xx%」（来自 ocrHitRate）。
+        #   这里改成如实描述，避免误读成数据异常。
         log(
-            f"[分片汇总] {source}：缓存命中 {stats['ocrCacheHit']} / 计划 {stats['plannedImages']}"
-            f"（各片中位 {stats['ocrHitRateMedian'] * 100:.0f}%）；"
+            f"[分片汇总] {source}：本片计划 {stats['plannedImages']} 图 / "
+            f"缓存池 {stats['ocrCacheHit']} 条（各片中位命中 "
+            f"{stats['ocrHitRateMedian'] * 100:.0f}%）；"
             f"有效秒/次中位 {sorted(stats['ocrEffectiveSecs'])[len(stats['ocrEffectiveSecs']) // 2]:.3f}"
             if stats["ocrEffectiveSecs"] else
-            f"[分片汇总] {source}：缓存命中 {stats['ocrCacheHit']} / 计划 {stats['plannedImages']}"
+            f"[分片汇总] {source}：本片计划 {stats['plannedImages']} 图 / "
+            f"缓存池 {stats['ocrCacheHit']} 条（各片中位命中 "
+            f"{stats['ocrHitRateMedian'] * 100:.0f}%）"
         )
 
     if stats["total"]:
@@ -4842,18 +4851,26 @@ def do_merge_summary(args) -> int:
         _np = int(_image_check.get("noDetailPostsCount") or 0)
         _dp = int(_image_check.get("deletedPostsCount") or 0)
         _fp = int(_image_check.get("driftPostsCount") or 0)
-        if _np or _dp or _fp:
+        _pp = int(_image_check.get("placeholderPostsCount") or 0)
+        if _np or _dp or _fp or _pp:
             log(
                 f"[防线2] 不判失败的差额来源：源站已删帖 {_dp} 个 / "
-                f"详情未抓到（无据核对）{_np} 个 / 采样漂移（|差额|≤2）{_fp} 个"
+                f"详情未抓到（无据核对）{_np} 个 / 采样漂移（|差额|≤2）{_fp} 个 / "
+                f"源站占位图凑数 {_pp} 个"
             )
             for _lst, _label in (
                 (_image_check.get("deletedPosts") or [], "已删帖"),
                 (_image_check.get("noDetailPosts") or [], "无详情"),
                 (_image_check.get("driftPosts") or [], "采样漂移"),
+                (_image_check.get("placeholderPosts") or [], "占位图"),
             ):
                 if _lst:
                     log(f"[防线2]   {_label}样本（前5）：{_lst[:5]}")
+        # 真不符必须逐条留证：只有数量没有明细，事后无法判断是漏图还是源站改帖
+        _mp = int(_image_check.get("mismatchPostListCount") or 0)
+        if _mp:
+            log(f"[防线2] 判定失败的不符帖 {_mp} 个，逐条明细（前30）："
+                f"{_image_check.get('mismatchPostList') or []}")
         if _image_check.get("passed") is False:
             passed = False
     except Exception as _exc:  # noqa: BLE001

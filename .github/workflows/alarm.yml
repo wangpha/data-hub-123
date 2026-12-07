@@ -153,7 +153,7 @@ jobs:
           #     ① 自测期间 schedule 触发的生产实例会误判「已有闹钟」而退出；
           #     ② 自测实例去数「其他在跑」时会把生产闹钟算进去，行为与生产不一致。
           #   判据：run 的 name 里带「自测」的不算。无法判别的（拿不到 inputs）按生产算。
-          RUNNING=$(curl -sS --max-time 30 \
+          RUNNING=$(curl -sS -L --max-time 30 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/alarm.yml/runs?status=in_progress&per_page=20" \
@@ -190,6 +190,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -u
+          # ⚠ 2026-12-07 根因修复（实测 15:00 档整档丢失）：
+          #   仓库改名后，`GITHUB_REPOSITORY` 在**旧实例启动那一刻**就被固定成旧名，
+          #   之后每次 API 调用都打到旧路径 → 301/307 重定向。
+          #   而 curl 默认不跟随重定向、代码只认 204 → dispatch 全部判失败却没人看见
+          #   → 15:00 档静默丢失。
+          #   修法：① 所有 API 调用加 `-L`（跟随重定向）
+          #         ② 只认 2xx（204/200），并把非 2xx 的响应体打出来，不再静默
+          #         ③ 仓名以运行时 `GITHUB_REPOSITORY` 为准（GitHub 保证是当前名）
+          REPO_SLUG="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY 未设置}"
+          echo "仓名：$REPO_SLUG"
           # 五档：从全局 env HUB_SLOTS 派生（唯一事实源，与 crawl.yml 同源）
           # 只在「该分钟的第 0-19 秒」触发，保证每档只触发一次
           # ⚠ 2026-12-05：不再在此硬编码，避免改档位时三处不同源。
@@ -259,10 +269,10 @@ jobs:
           #         JSON 解析失败让 python 非零退出，由 bash 的 `|| echo ""` 兜底
           #         （与原 except 的语义一致：出错 = 没有更新的闹钟 = 不让位）。
           has_newer() {
-            NEWER_ID=$(curl -sS --max-time 30 \
+            NEWER_ID=$(curl -sS -L --max-time 30 \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/alarm.yml/runs?status=in_progress&per_page=30" \
+              "https://api.github.com/repos/${REPO_SLUG}/actions/workflows/alarm.yml/runs?status=in_progress&per_page=30" \
               2>/dev/null | python3 -c "$(printf '%s\n' \
               'import sys, json' \
               'me = int("'"$GITHUB_RUN_ID"'" or 0)' \
@@ -284,19 +294,21 @@ jobs:
             fi
             echo "[接力 $(TZ=Asia/Shanghai date '+%H:%M:%S')] 距到期 ≤ ${RELAY_LEAD} 分钟 → 派生下一个闹钟"
             local code
-            code=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 40 \
+            code=$(curl -sS -L -o /dev/null -w "%{http_code}" --max-time 40 \
               -X POST \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               -H "Content-Type: application/json" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/alarm.yml/dispatches" \
+              "https://api.github.com/repos/${REPO_SLUG}/actions/workflows/alarm.yml/dispatches" \
               -d "$RELAY_PAYLOAD" 2>/dev/null || echo "000")
             # ⚠ 2026-11-27 修复：原写成大写 $CODE，但声明/赋值是小写 code。
             #   脚本是 `set -u` 运行的 → unbound variable → 派生后立刻中止 → 实例 failure。
             #   实测：run 45922964422「CODE: unbound variable」，curl 其实已成功，
             #   但结果没记录、RELAYED 没判定、没走正常退出路径。
-            echo "    dispatch alarm.yml HTTP $code $([ "$code" = "204" ] && echo '✅ 已派生' || echo '⚠ 派生失败')"
-            [ "$code" = "204" ] || RELAYED=0      # 失败则下一轮重试
+            # ⚠ 2026-12-07：只认 204 太严 —— 跟随重定向后也可能是 200/201。
+            #   改为 2xx 都算成功（dispatch 正常是 204）。
+            echo "    dispatch alarm.yml HTTP $code $([ "${code:0:1}" = "2" ] && echo '✅ 已派生' || echo '⚠ 派生失败')"
+            [ "${code:0:1}" = "2" ] || RELAYED=0      # 失败则下一轮重试
           }
 
           echo "闹钟启动：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')"
@@ -362,18 +374,28 @@ jobs:
                 else
                   echo "[$(TZ=Asia/Shanghai date '+%H:%M:%S')] 🎯 命中档位 $S → 触发主流程"
                 fi
-                CODE=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 40 \
+                CODE=$(curl -sS -L -o /dev/null -w "%{http_code}" --max-time 40 \
                   -X POST \
                   -H "Authorization: Bearer $GH_TOKEN" \
                   -H "Accept: application/vnd.github+json" \
                   -H "Content-Type: application/json" \
-                  "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/crawl.yml/dispatches" \
+                  "https://api.github.com/repos/${REPO_SLUG}/actions/workflows/crawl.yml/dispatches" \
                   -d "{\"ref\":\"main\",\"inputs\":{\"source\":\"all\",\"slot\":\"$S\"}}" 2>/dev/null || echo "000")
-                echo "    HTTP $CODE $([ "$CODE" = "204" ] && echo '✅ 已触发' || echo '⚠ 触发失败')"
-                case " $FIRED $LATE_FIRED " in
-                  *" $KEY "*) ;;
-                  *) if [ "$HIT" = 2 ]; then LATE_FIRED="$LATE_FIRED $KEY"; else FIRED="$FIRED $KEY"; fi ;;
-                esac
+                # ⚠ 2026-12-07 根因修复（实测 15:00 档整档丢失）：
+                #   原代码**不管成败都把档位记进 FIRED** → 一次 dispatch 失败
+                #   （改名后 301/307 未跟随，HTTP 307 ≠ 204）就永久放弃该档，
+                #   日志里只有一行「⚠ 触发失败」淹没在几千行里。
+                #   修法：只有 2xx 才记账；失败则**不记账**，下一轮（20 秒后）重试。
+                #   注意：档位窗口结束后自然不再命中，不会无限重试。
+                if [ "${CODE:0:1}" = "2" ]; then
+                  echo "    HTTP $CODE ✅ 已触发"
+                  case " $FIRED $LATE_FIRED " in
+                    *" $KEY "*) ;;
+                    *) if [ "$HIT" = 2 ]; then LATE_FIRED="$LATE_FIRED $KEY"; else FIRED="$FIRED $KEY"; fi ;;
+                  esac
+                else
+                  echo "    HTTP $CODE ⚠ 触发失败 → 不记账，下一轮重试（档位 $S 未完成）"
+                fi
               fi
             done
 
