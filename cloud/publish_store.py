@@ -176,9 +176,9 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "") -> dict:
     #   把 20:10 改成 19:50 后，publish 会把 slot="19:50" 判为「不在白名单」
     #   → **不写入 completedSlots** → gate 的自愈补跑认为该档没跑过 → 每轮都补跑
     #   （重复采集 + 重复 publish，正是「任务重复操作」）。这是不同源缺陷。
-    #   修法：从 workflow 全局 env `LIUHE_SLOTS`（唯一事实源）派生；
+    #   修法：从 workflow 全局 env `HUB_SLOTS`（唯一事实源）派生；
     #   未设置时退回默认值（向后兼容本地/测试）。
-    _slots_env = os.environ.get("LIUHE_SLOTS", "").strip()
+    _slots_env = os.environ.get("HUB_SLOTS", "").strip()
     if _slots_env:
         _SLOT_WHITELIST = tuple(s for s in _slots_env.split() if s)
     else:

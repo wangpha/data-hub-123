@@ -13,12 +13,12 @@
     → gate 自愈补跑认为没跑过 → 每轮都补跑（重复采集 + 重复 publish）
 
 ## 现在的设计
-crawl.yml / alarm.yml 全局 `LIUHE_SLOTS` 是唯一真源；
+crawl.yml / alarm.yml 全局 `HUB_SLOTS` 是唯一真源；
 gate 的 SLOTS_NAME / SLOTS_MIN、_IN_SLOT_WINDOW、alarm 的 SLOTS、
 publish_store 的白名单，全部从它派生。
 
 ## 怎么测
-1. 源码级：确认各处确实是**派生**（引用 LIUHE_SLOTS），不是另一份字面量
+1. 源码级：确认各处确实是**派生**（引用 HUB_SLOTS），不是另一份字面量
 2. 行为级：用 bash 真实执行 crawl.yml 里那段派生脚本，验证产出正确
 3. 边界级：五档窗口互不重叠（重叠 = 两档同时开跑 = 用户说的「重贴」）
 """
@@ -42,30 +42,30 @@ _EXPECTED_MIN = (720, 900, 1080, 1190, 1240)
 
 def _slots_from_workflow(path: Path) -> tuple[str, ...]:
     text = path.read_text(encoding="utf-8")
-    m = re.search(r'LIUHE_SLOTS:\s*"([^"]+)"', text)
-    assert m, f"{path.name} 必须定义全局 env LIUHE_SLOTS"
+    m = re.search(r'HUB_SLOTS:\s*"([^"]+)"', text)
+    assert m, f"{path.name} 必须定义全局 env HUB_SLOTS"
     return tuple(s for s in m.group(1).split() if s)
 
 
 # ---------------------------------------------------------------- 源码级
 def test_crawl_has_single_source():
-    """crawl.yml 的 LIUHE_SLOTS 必须就是期望的五档。"""
+    """crawl.yml 的 HUB_SLOTS 必须就是期望的五档。"""
     assert _slots_from_workflow(_CRAWL) == _EXPECTED
 
 
 def test_alarm_has_same_single_source():
-    """alarm.yml 的 LIUHE_SLOTS 必须与 crawl.yml 完全一致（否则闹钟按旧档位派发）。"""
+    """alarm.yml 的 HUB_SLOTS 必须与 crawl.yml 完全一致（否则闹钟按旧档位派发）。"""
     assert _slots_from_workflow(_ALARM) == _slots_from_workflow(_CRAWL)
 
 
 def test_gate_slots_derived_not_hardcoded():
-    """gate 的 SLOTS_NAME / SLOTS_MIN 必须从 LIUHE_SLOTS 派生，不得另写字面量。"""
+    """gate 的 SLOTS_NAME / SLOTS_MIN 必须从 HUB_SLOTS 派生，不得另写字面量。"""
     text = _CRAWL.read_text(encoding="utf-8")
     # SLOTS_NAME 必须引用环境变量
     m = re.search(r'SLOTS_NAME="([^"]*)"', text)
     assert m, "gate 必须有 SLOTS_NAME"
-    assert "LIUHE_SLOTS" in m.group(1), (
-        f"SLOTS_NAME 必须从 LIUHE_SLOTS 派生，实际：{m.group(1)!r}"
+    assert "HUB_SLOTS" in m.group(1), (
+        f"SLOTS_NAME 必须从 HUB_SLOTS 派生，实际：{m.group(1)!r}"
     )
     # SLOTS_MIN 必须由名称换算（不能再出现 "720 900 1080 ..." 这样的字面量列表）
     m2 = re.search(r'SLOTS_MIN="([^"]*)"', text)
@@ -74,26 +74,26 @@ def test_gate_slots_derived_not_hardcoded():
         f"SLOTS_MIN 不得是硬编码分钟数字面量，实际：{m2.group(1)!r}"
     )
     # _IN_SLOT_WINDOW 的循环也必须引用环境变量
-    m3 = re.search(r"for _sn2 in \$\{LIUHE_SLOTS", text)
-    assert m3, "_IN_SLOT_WINDOW 的档位循环必须从 LIUHE_SLOTS 派生"
+    m3 = re.search(r"for _sn2 in \$\{HUB_SLOTS", text)
+    assert m3, "_IN_SLOT_WINDOW 的档位循环必须从 HUB_SLOTS 派生"
 
 
 def test_alarm_slots_derived_not_hardcoded():
-    """alarm.yml 的 SLOTS 必须从 LIUHE_SLOTS 派生。"""
+    """alarm.yml 的 SLOTS 必须从 HUB_SLOTS 派生。"""
     text = _ALARM.read_text(encoding="utf-8")
     m = re.search(r'SLOTS="([^"]*)"', text)
     assert m, "alarm 必须有 SLOTS 赋值"
-    assert "LIUHE_SLOTS" in m.group(1), (
-        f"alarm SLOTS 必须从 LIUHE_SLOTS 派生，实际：{m.group(1)!r}"
+    assert "HUB_SLOTS" in m.group(1), (
+        f"alarm SLOTS 必须从 HUB_SLOTS 派生，实际：{m.group(1)!r}"
     )
 
 
 def test_publish_whitelist_derived_from_env():
-    """publish_store 的白名单必须从 LIUHE_SLOTS 派生（否则新档位 publish 不记账）。"""
+    """publish_store 的白名单必须从 HUB_SLOTS 派生（否则新档位 publish 不记账）。"""
     src = _PUBLISH.read_text(encoding="utf-8")
-    assert "LIUHE_SLOTS" in src, "publish_store 必须从 LIUHE_SLOTS 读档位白名单"
-    assert re.search(r'os\.environ\.get\(\s*["\']LIUHE_SLOTS', src), (
-        "必须用 os.environ.get('LIUHE_SLOTS') 读取"
+    assert "HUB_SLOTS" in src, "publish_store 必须从 HUB_SLOTS 读档位白名单"
+    assert re.search(r'os\.environ\.get\(\s*["\']HUB_SLOTS', src), (
+        "必须用 os.environ.get('HUB_SLOTS') 读取"
     )
     # 硬编码只能作为 else 兜底
     idx = src.find("_SLOT_WHITELIST = (")
@@ -110,7 +110,7 @@ def test_shell_derivation_actually_runs():
     """
     script = r'''
 set -u
-SLOTS_NAME="${LIUHE_SLOTS:-12:00 15:00 18:00 19:50 20:40}"
+SLOTS_NAME="${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:40}"
 SLOTS_MIN=""
 for _sn in $SLOTS_NAME; do
   _sh=${_sn%%:*}; _sm2=${_sn##*:}
@@ -123,7 +123,7 @@ echo "MIN=$SLOTS_MIN"
     r = subprocess.run(
         ["bash", "-c", script],
         capture_output=True, text=True, timeout=30,
-        env={"PATH": "/usr/bin:/bin:/usr/local/bin", "LIUHE_SLOTS": " ".join(_EXPECTED)},
+        env={"PATH": "/usr/bin:/bin:/usr/local/bin", "HUB_SLOTS": " ".join(_EXPECTED)},
     )
     assert r.returncode == 0, f"派生脚本执行失败：{r.stderr}"
     out = dict(
@@ -152,7 +152,7 @@ def test_gate_window_matches_expected():
     """gate 的窗口判定必须对每个档位边界给出正确结果（含边界值）。"""
     script = r'''
 set -u
-SLOTS_NAME="${LIUHE_SLOTS:-12:00 15:00 18:00 19:50 20:40}"
+SLOTS_NAME="${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:40}"
 hit() {
   local NOW_M_TMP=$1
   for _sn2 in $SLOTS_NAME; do
@@ -169,7 +169,7 @@ for t in 719 720 749 750 1189 1190 1219 1220 1239 1240 1269 1270; do hit "$t" ||
     r = subprocess.run(
         ["bash", "-c", script],
         capture_output=True, text=True, timeout=30,
-        env={"PATH": "/usr/bin:/bin:/usr/local/bin", "LIUHE_SLOTS": " ".join(_EXPECTED)},
+        env={"PATH": "/usr/bin:/bin:/usr/local/bin", "HUB_SLOTS": " ".join(_EXPECTED)},
     )
     assert r.returncode == 0, r.stderr
     got = {}
@@ -210,9 +210,9 @@ def test_publish_accepts_new_slot_end_to_end(tmp_path):
             encoding="utf-8",
         )
         if env_val is None:
-            _os.environ.pop("LIUHE_SLOTS", None)
+            _os.environ.pop("HUB_SLOTS", None)
         else:
-            _os.environ["LIUHE_SLOTS"] = env_val
+            _os.environ["HUB_SLOTS"] = env_val
         logs: list[str] = []
         r = ps.publish(incoming, store, log=logs.append, slot=slot)
         m = json.loads((store / "manifest.json").read_text(encoding="utf-8"))

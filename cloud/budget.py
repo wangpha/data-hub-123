@@ -307,6 +307,6 @@ def decide_transfer(
 
 def timeouts_from_env() -> tuple[float, float]:
     """从环境变量读分片/merge 的 job timeout（秒），默认 1500（25 分）。"""
-    shard = float(os.environ.get("LIUHE_SHARD_JOB_TIMEOUT", "1500") or 1500)
-    merge = float(os.environ.get("LIUHE_MERGE_JOB_TIMEOUT", "1500") or 1500)
+    shard = float(os.environ.get("HUB_SHARD_JOB_TIMEOUT", "1500") or 1500)
+    merge = float(os.environ.get("HUB_MERGE_JOB_TIMEOUT", "1500") or 1500)
     return shard, merge

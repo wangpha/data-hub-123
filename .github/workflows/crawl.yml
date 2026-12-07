@@ -187,14 +187,14 @@ env:
   # ⚠ 2026-11-28 修正：原注释写「40 分 → 2400」，是早期值，后来调到 58 分但注释没跟着改，
   #   会误导排查（按注释算容量会差 18 分钟）。容量还要乘 USABLE_RATIO=0.6 留开销余量，
   #   所以 3480×0.6=2088 秒（34.8 分）才是真正可用的单片预算。
-  LIUHE_SHARD_JOB_TIMEOUT: "1800"
+  HUB_SHARD_JOB_TIMEOUT: "1800"
   # 五档（唯一事实源）：gate 的窗口判断、publish 的 completedSlots 白名单、
   # 自愈补跑遍历，三处都从这里派生。
   # ⚠ 2026-12-05：原 publish_store.py 里另有一份硬编码白名单
   #   ("12:00","15:00","18:00","20:10","20:40")，改档位时不同步会导致
   #   「新档位 publish 不写 completedSlots → gate 认为没跑过 → 反复补跑」。
   #   现在统一由本变量派生，避免两处不同源。
-  LIUHE_SLOTS: "12:00 15:00 18:00 19:50 20:40"
+  HUB_SLOTS: "12:00 15:00 18:00 19:50 20:40"
   #   ① aocai 1→6：plan 算出需 6 片（全片 114.7 分钟 ÷ 18.8），但 matrix 只给 1 片
   #      → 那 1 片收全量 → 时间预算到点 → 2215 张图 not_processed → 防线2 失败。
   #   ② dahkg 18→12→10：实测每片只要 2-7 分钟（预算 16 分钟），降片数不影响完整性。
@@ -263,8 +263,8 @@ jobs:
       - name: 检出私有数据仓（读产物）
         uses: actions/checkout@v4
         with:
-          repository: wangpha/liuhe-data
-          token: ${{ secrets.LIUHE_DATA_TOKEN }}
+          repository: wangpha/data-hub-123-store
+          token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
           # 只需要 data/ 目录，不要拉全部历史（产物很大）
           fetch-depth: 1
@@ -333,8 +333,8 @@ jobs:
       - name: 检出私有数据仓（读产物）
         uses: actions/checkout@v4
         with:
-          repository: wangpha/liuhe-data
-          token: ${{ secrets.LIUHE_DATA_TOKEN }}
+          repository: wangpha/data-hub-123-store
+          token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
           fetch-depth: 1
       - name: 安装依赖
@@ -389,7 +389,7 @@ jobs:
       - name: 判断是否命中五档（窗口 + 自愈补跑）
         id: gate
         env:
-          DATA_TOKEN: ${{ secrets.LIUHE_DATA_TOKEN }}
+          DATA_TOKEN: ${{ secrets.HUB_DATA_TOKEN }}
           # 查「有没有在跑的 run」需要读 actions:read
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -468,8 +468,8 @@ jobs:
             #   非窗口时间（如 schedule 抖动触发）才按原逻辑跳过。
             _IN_SLOT_WINDOW=0
             _NOW_M_TMP=$(( 10#$(TZ=Asia/Shanghai date +%H) * 60 + 10#$(TZ=Asia/Shanghai date +%M) ))
-            # ⚠ 2026-12-05：从 LIUHE_SLOTS 派生（不再硬编码分钟数，避免改档位时不同源）
-            for _sn2 in ${LIUHE_SLOTS:-12:00 15:00 18:00 19:50 20:40}; do
+            # ⚠ 2026-12-05：从 HUB_SLOTS 派生（不再硬编码分钟数，避免改档位时不同源）
+            for _sn2 in ${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:40}; do
               _sh2=${_sn2%%:*}; _sm2b=${_sn2##*:}
               _sm=$(( 10#$_sh2 * 60 + 10#$_sm2b ))
               if [ "$_NOW_M_TMP" -ge "$_sm" ] && [ "$_NOW_M_TMP" -le $((_sm + 29)) ]; then
@@ -503,12 +503,12 @@ jobs:
 
           # ------------------------------------------------------------------
           # 五档定义
-          #   名称从全局 env LIUHE_SLOTS 派生（唯一事实源）；
+          #   名称从全局 env HUB_SLOTS 派生（唯一事实源）；
           #   分钟数从名称换算（HH*60+MM），不再手写第二份数字。
           #   ⚠ 2026-12-05 用户要求：耗时问题彻底修复后把 20:10 提前到 19:50。
           #     窗口 1190..1219，与 20:40 的 1240..1269 仍不重叠（1219 < 1240）。
           # ------------------------------------------------------------------
-          SLOTS_NAME="${LIUHE_SLOTS:-12:00 15:00 18:00 19:50 20:40}"
+          SLOTS_NAME="${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:40}"
           SLOTS_MIN=""
           for _sn in $SLOTS_NAME; do
             _sh=${_sn%%:*}; _sm2=${_sn##*:}
@@ -567,7 +567,7 @@ jobs:
           # ② 自愈补跑：查数据仓 manifest 的 generatedAt，判断今天跑过哪一档
           LAST_TS=""
           if [ -n "${DATA_TOKEN:-}" ]; then
-            BODY=$(curl -sS --max-time 30 -H "Authorization: Bearer $DATA_TOKEN" -H "Accept: application/vnd.github.raw" "https://api.github.com/repos/wangpha/liuhe-data/contents/manifest.json" 2>/dev/null || true)
+            BODY=$(curl -sS --max-time 30 -H "Authorization: Bearer $DATA_TOKEN" -H "Accept: application/vnd.github.raw" "https://api.github.com/repos/wangpha/data-hub-123-store/contents/manifest.json" 2>/dev/null || true)
             LAST_TS=$(echo "$BODY" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('generatedAt') or '')" 2>/dev/null || true)
           fi
           echo "数据仓 manifest.generatedAt = ${LAST_TS:-（取不到）}"
@@ -723,8 +723,8 @@ jobs:
       - name: 检出私有数据仓
         uses: actions/checkout@v4
         with:
-          repository: wangpha/liuhe-data
-          token: ${{ secrets.LIUHE_DATA_TOKEN }}
+          repository: wangpha/data-hub-123-store
+          token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
       - name: 清理轮转（图片 2 天 / 产物 30 期）
         working-directory: repo
@@ -734,8 +734,8 @@ jobs:
       - name: 提交轮转结果
         working-directory: repo/work/store
         run: |
-          git config user.name  "liuhe-bot"
-          git config user.email "liuhe-bot@users.noreply.github.com"
+          git config user.name  "datahub-bot"
+          git config user.email "datahub-bot@users.noreply.github.com"
           git add -A
           if git diff --cached --quiet; then echo "无变化"; else
             git commit -m "cleanup: 图片2天/产物30期轮转 $(date -u +%Y-%m-%dT%H:%M:%SZ)"; git push; fi
@@ -769,8 +769,8 @@ jobs:
       - name: 检出私有数据仓（读状态）
         uses: actions/checkout@v4
         with:
-          repository: wangpha/liuhe-data
-          token: ${{ secrets.LIUHE_DATA_TOKEN }}
+          repository: wangpha/data-hub-123-store
+          token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
       - name: 安装依赖
         working-directory: repo
@@ -1017,7 +1017,7 @@ jobs:
           #   → 7 个分片 SIGTERM）：media 阶段（下载+重试+OCR）必须有时间预算，
           #   否则 522 把某批下载拖到 8 分钟，循环仍会继续跑后续批次直到 SIGTERM。
           #   1000 秒 = SHARD_TO(1200) - 200（留打包/上传/收尾）
-          export LIUHE_MEDIA_BUDGET_SEC=1500
+          export HUB_MEDIA_BUDGET_SEC=1500
           EXTRA=""
           [ "$NO_OCR" = "true" ] && EXTRA="$EXTRA --no-ocr"
           [ "$NO_IMAGES" = "true" ] && EXTRA="$EXTRA --no-images"
@@ -1365,7 +1365,7 @@ jobs:
           #   → 7 个分片 SIGTERM）：media 阶段（下载+重试+OCR）必须有时间预算，
           #   否则 522 把某批下载拖到 8 分钟，循环仍会继续跑后续批次直到 SIGTERM。
           #   1000 秒 = SHARD_TO(1200) - 200（留打包/上传/收尾）
-          export LIUHE_MEDIA_BUDGET_SEC=1500
+          export HUB_MEDIA_BUDGET_SEC=1500
           EXTRA=""
           [ "$NO_OCR" = "true" ] && EXTRA="$EXTRA --no-ocr"
           [ "$NO_IMAGES" = "true" ] && EXTRA="$EXTRA --no-images"
@@ -1639,7 +1639,7 @@ jobs:
           #   → 7 个分片 SIGTERM）：media 阶段（下载+重试+OCR）必须有时间预算，
           #   否则 522 把某批下载拖到 8 分钟，循环仍会继续跑后续批次直到 SIGTERM。
           #   1000 秒 = SHARD_TO(1200) - 200（留打包/上传/收尾）
-          export LIUHE_MEDIA_BUDGET_SEC=1500
+          export HUB_MEDIA_BUDGET_SEC=1500
           EXTRA=""
           [ "$NO_OCR" = "true" ] && EXTRA="$EXTRA --no-ocr"
           [ "$NO_IMAGES" = "true" ] && EXTRA="$EXTRA --no-images"
@@ -1749,8 +1749,8 @@ jobs:
       - name: 检出私有数据仓（读状态：期号/快照）
         uses: actions/checkout@v4
         with:
-          repository: wangpha/liuhe-data
-          token: ${{ secrets.LIUHE_DATA_TOKEN }}
+          repository: wangpha/data-hub-123-store
+          token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
       - name: 安装系统依赖（opencv 需要 libGL）
         run: |
@@ -1840,7 +1840,7 @@ jobs:
         id: merge
         working-directory: repo
         env:
-          LIUHE_CLOUD_WORK: work
+          HUB_CLOUD_WORK: work
           NO_OCR: ${{ github.event.inputs.no_ocr || 'false' }}
           NO_IMAGES: ${{ github.event.inputs.no_images || 'false' }}
           LIMIT: ${{ github.event.inputs.limit || '0' }}
@@ -1972,8 +1972,8 @@ jobs:
       - name: 检出私有数据仓（读状态：期号/快照）
         uses: actions/checkout@v4
         with:
-          repository: wangpha/liuhe-data
-          token: ${{ secrets.LIUHE_DATA_TOKEN }}
+          repository: wangpha/data-hub-123-store
+          token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
       - name: 安装系统依赖（opencv 需要 libGL）
         run: |
@@ -2057,7 +2057,7 @@ jobs:
         id: merge
         working-directory: repo
         env:
-          LIUHE_CLOUD_WORK: work
+          HUB_CLOUD_WORK: work
           NO_OCR: ${{ github.event.inputs.no_ocr || 'false' }}
           NO_IMAGES: ${{ github.event.inputs.no_images || 'false' }}
           LIMIT: ${{ github.event.inputs.limit || '0' }}
@@ -2169,8 +2169,8 @@ jobs:
       - name: 检出私有数据仓（读状态：期号/快照）
         uses: actions/checkout@v4
         with:
-          repository: wangpha/liuhe-data
-          token: ${{ secrets.LIUHE_DATA_TOKEN }}
+          repository: wangpha/data-hub-123-store
+          token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
       - name: 安装系统依赖（opencv 需要 libGL）
         run: |
@@ -2254,7 +2254,7 @@ jobs:
         id: merge
         working-directory: repo
         env:
-          LIUHE_CLOUD_WORK: work
+          HUB_CLOUD_WORK: work
           NO_OCR: ${{ github.event.inputs.no_ocr || 'false' }}
           NO_IMAGES: ${{ github.event.inputs.no_images || 'false' }}
           LIMIT: ${{ github.event.inputs.limit || '0' }}
@@ -2517,8 +2517,8 @@ jobs:
       - name: 检出私有数据仓
         uses: actions/checkout@v4
         with:
-          repository: wangpha/liuhe-data
-          token: ${{ secrets.LIUHE_DATA_TOKEN }}
+          repository: wangpha/data-hub-123-store
+          token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
       # ⚠ 2026-11-25 根因修复（state 跨 job 断层）：
       #
@@ -2661,8 +2661,8 @@ jobs:
       - name: 提交并推送
         working-directory: repo/work/store
         run: |
-          git config user.name  "liuhe-bot"
-          git config user.email "liuhe-bot@users.noreply.github.com"
+          git config user.name  "datahub-bot"
+          git config user.email "datahub-bot@users.noreply.github.com"
           git add -A
           if git diff --cached --quiet; then echo "无变化"; exit 0; fi
           # ⚠ 2026-11-21：commit message 里带上期号，供本地软件反查

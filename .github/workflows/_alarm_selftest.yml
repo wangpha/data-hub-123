@@ -88,7 +88,7 @@ jobs:
                   po = Path(td) / "payload.json"
                   script = "\n".join([
                       "set -u", STUB,
-                      "GH_TOKEN=x; GITHUB_REPOSITORY=wangpha/liuhe-collect",
+                      "GH_TOKEN=x; GITHUB_REPOSITORY=wangpha/data-hub-123",
                       f"GITHUB_RUN_ID={me}", f'FAKE_FILE="{ff}"', f'PAYLOAD_OUT="{po}"',
                       has_newer_dbg,
                       'if has_newer; then echo "HAS=1"; else echo "HAS=0"; fi',
@@ -116,7 +116,7 @@ jobs:
                   po = Path(td) / "payload.json"
                   script = "\n".join([
                       "set -u", STUB,
-                      "GH_TOKEN=x; GITHUB_REPOSITORY=wangpha/liuhe-collect",
+                      "GH_TOKEN=x; GITHUB_REPOSITORY=wangpha/data-hub-123",
                       f'PAYLOAD_OUT="{po}"',
                       f'RELAYED=0; IS_TEST={is_test}; TEST_SLOT="{slot}"; RUN_MIN={rmin}; RELAY_LEAD=8',
                       spawn, "spawn_relay", 'echo "RELAYED=$RELAYED"',

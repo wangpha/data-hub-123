@@ -34,7 +34,7 @@ def _meta(post_count, image_count, user_count, duration, scan_scanned,
     cached, fetched, failed = detail
     dl, skipped, failed_img, unique = images
     return {
-        "source": "六合论坛（高手论坛）· 最多赞",
+        "source": "高手论坛 · 最多赞",
         "sourceId": "tuku", "sourceName": "49图库",
         "sourceUrl": "https://49208.com/#/forum",
         "metricLabel": "点赞", "metricField": "likes",

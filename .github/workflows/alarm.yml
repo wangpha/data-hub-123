@@ -1,6 +1,6 @@
 name: 定时闹钟
 # ⚠ 2026-11-27 根因修复：防重复检查与 has_newer 读的是 **run** 的 name（不是 job 的 name）。
-#   原来只给 job 起了「闹钟·自测」名，run 的 name 始终是「六合定时闹钟」
+#   原来只给 job 起了「闹钟·自测」名，run 的 name 始终是「定时闹钟」
 #   → 自测实例被当成生产闹钟参与让位竞争（实测 45922964422 / 45926815654）。
 #   run-name 决定 run 的 name；test_slot 非空时标「自测」，这样两处判定才真的生效。
 run-name: ${{ github.event.inputs.test_slot && '定时闹钟·自测' || '定时闹钟' }}
@@ -108,12 +108,12 @@ permissions:
   actions: write        # 调 workflow_dispatch API 需要
   contents: read
 
-# 五档（唯一事实源）：必须与 crawl.yml 的 LIUHE_SLOTS 保持一致。
+# 五档（唯一事实源）：必须与 crawl.yml 的 HUB_SLOTS 保持一致。
 # ⚠ 2026-12-05：原来这里单独硬编码 SLOTS，与 crawl.yml / publish_store.py 三处不同源，
 #   改档位时漏改一处就会出现「闹钟按旧档位派发 / publish 不记新档位 → 反复补跑」。
-#   现在统一由本变量派生（下方 SLOTS 从 $LIUHE_SLOTS 读）。
+#   现在统一由本变量派生（下方 SLOTS 从 $HUB_SLOTS 读）。
 env:
-  LIUHE_SLOTS: "12:00 15:00 18:00 19:50 20:40"
+  HUB_SLOTS: "12:00 15:00 18:00 19:50 20:40"
 
 jobs:
   alarm:
@@ -190,10 +190,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -u
-          # 五档：从全局 env LIUHE_SLOTS 派生（唯一事实源，与 crawl.yml 同源）
+          # 五档：从全局 env HUB_SLOTS 派生（唯一事实源，与 crawl.yml 同源）
           # 只在「该分钟的第 0-19 秒」触发，保证每档只触发一次
           # ⚠ 2026-12-05：不再在此硬编码，避免改档位时三处不同源。
-          SLOTS="${LIUHE_SLOTS:-12:00 15:00 18:00 19:50 20:40}"
+          SLOTS="${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:40}"
           # 自测模式：test_slot 非空时只用它做档位，运行分钟数也缩短
           TEST_SLOT="${{ github.event.inputs.test_slot }}"
           TEST_MIN="${{ github.event.inputs.test_minutes }}"

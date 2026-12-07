@@ -81,12 +81,12 @@ def _ensure_core_importable() -> None:
     """把 `core` 包放进 sys.path。
 
     优先级：
-      1. 环境变量 LIUHE_CORE_PATH 指定的目录（本地开发指向 D:\\qode工作区）；
+      1. 环境变量 HUB_CORE_PATH 指定的目录（本地开发指向 D:\\qode工作区）；
       2. 本文件同级的 `core/`（公开仓库里是 .pyc 二进制版）；
       3. 当前工作目录（本地从工作区根跑时）。
     """
     here = Path(__file__).resolve().parent
-    override = os.environ.get("LIUHE_CORE_PATH", "").strip()
+    override = os.environ.get("HUB_CORE_PATH", "").strip()
     candidates: list[Path] = []
     if override:
         candidates.append(Path(override))
@@ -98,7 +98,7 @@ def _ensure_core_importable() -> None:
             p = str(cand)
             if p not in sys.path:
                 sys.path.insert(0, p)
-            os.environ.setdefault("LIUHE_CORE_ROOT", p)
+            os.environ.setdefault("HUB_CORE_ROOT", p)
             return
     raise RuntimeError(
         "找不到 core 包（已尝试: " + ", ".join(str(c) for c in candidates) + "）"
@@ -125,7 +125,7 @@ def prepare(force_cpu: bool = True) -> dict:
     return {
         "platform": sys.platform,
         "python": sys.version.split()[0],
-        "core_root": os.environ.get("LIUHE_CORE_ROOT", ""),
+        "core_root": os.environ.get("HUB_CORE_ROOT", ""),
         "QODE_OCR_DML": os.environ.get("QODE_OCR_DML", ""),
         "QODE_OCR_PROCS": os.environ.get("QODE_OCR_PROCS", ""),
         "QODE_NO_GPU_LEASE": os.environ.get("QODE_NO_GPU_LEASE", ""),

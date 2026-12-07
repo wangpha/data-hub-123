@@ -30,7 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-DATA_REPO = "https://github.com/wangpha/liuhe-data.git"
+DATA_REPO = "https://github.com/wangpha/data-hub-123-store.git"
 APP_NAME = "123收集"
 
 #: 数据仓里的源目录名 -> (本地子目录名, 源 ID)
@@ -242,11 +242,7 @@ def rebuild_local(source_id: str, dest: Path) -> None:
     """补齐后用本地完整代码重新生成报表（文档 4.5 第 6 步）。"""
     log(f"[rebuild] 调用本地模块重建 {source_id} 报表（--out {dest}）")
     module = {"dahkg": "core.dahkg", "aocai": "core.forum", "tuku": "core.scraper"}[source_id]
-    cli = Path(r"D:\LiuHeInstalled25") / f"{APP_NAME}-cli.exe"
-    if cli.exists():
-        cmd = [str(cli), "--run-module", module, "--out", str(dest)]
-    else:
-        cmd = [sys.executable, "-m", module, "--out", str(dest)]
+    cmd = [sys.executable, "-m", module, "--out", str(dest)]
     proc = subprocess.run(cmd, check=False)
     if proc.returncode != 0:
         log(f"[rebuild] 警告：重建退出码 {proc.returncode}")

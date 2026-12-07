@@ -39,7 +39,7 @@ def log(message: str) -> None:
 
 
 def _work_dir(explicit: str | None) -> Path:
-    root = Path(explicit or os.environ.get("LIUHE_CLOUD_WORK") or "work").resolve()
+    root = Path(explicit or os.environ.get("HUB_CLOUD_WORK") or "work").resolve()
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -2149,7 +2149,7 @@ def _fill_missing_items(source: str, picked: list[dict], planned_ids, period: in
     #   现在把定义提到最前面（在 todo/log 之前）。
     # 补抓的总时间预算（秒）。超时后剩余 ID 如实写 unfinished，不再硬编码条数。
     try:
-        _MISSING_FIX_BUDGET = float(os.environ.get("LIUHE_MISSING_FIX_SEC", "300") or 300)
+        _MISSING_FIX_BUDGET = float(os.environ.get("HUB_MISSING_FIX_SEC", "300") or 300)
     except (TypeError, ValueError):
         _MISSING_FIX_BUDGET = 300.0
 
@@ -2816,7 +2816,7 @@ def _check_low_confidence(out_dir: Path, threshold: float = 0.7) -> dict:
     用户要求的是"低于阈值的单独列出"，不是"低于阈值的删掉"。
     阈值默认 0.7（实测当期 19715 条 claim 的分布：
       <0.5 为 0；0.5–0.7 有 4627；0.7–0.9 有 2302；≥0.9 有 12786；中位 0.95）。
-    可用环境变量 LIUHE_CONF_THRESHOLD 调整。
+    可用环境变量 HUB_CONF_THRESHOLD 调整。
     """
     import json as _json
 
@@ -3961,7 +3961,7 @@ def do_merge_summary(args) -> int:
                 )
                 _t_unf = time.time()
                 try:
-                    _unf_budget = float(os.environ.get("LIUHE_MERGE_UNFINISHED_SEC", "600") or 600)
+                    _unf_budget = float(os.environ.get("HUB_MERGE_UNFINISHED_SEC", "600") or 600)
                 except (TypeError, ValueError):
                     _unf_budget = 600.0
                 _fixed_unf = 0
@@ -5349,7 +5349,7 @@ def do_run(args, mode: str = "run") -> int:
         + (f" 样本 {sub_check['shortfall'][:3]}" if sub_check["shortfallCount"] else "  ✅")
     )
     # ---- OCR 七条第 6 条：低置信度 claim 单独归档（只归档，不删改产物）----
-    conf_threshold = float(os.environ.get("LIUHE_CONF_THRESHOLD", "0.7"))
+    conf_threshold = float(os.environ.get("HUB_CONF_THRESHOLD", "0.7"))
     conf_check = _check_low_confidence(out_dir, threshold=conf_threshold)
     if conf_check.get("totalClaims"):
         _guard.save_json(work / "audit" / f"low_confidence_{source}.json", conf_check)

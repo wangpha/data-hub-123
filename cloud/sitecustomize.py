@@ -28,7 +28,7 @@ import os
 def _quiet_onnxruntime() -> None:
     if os.environ.get("QODE_OCR_DML", "") != "0":
         return
-    if os.environ.get("LIUHE_ORT_QUIET", "1") != "1":
+    if os.environ.get("HUB_ORT_QUIET", "1") != "1":
         return
     try:
         import onnxruntime as ort
