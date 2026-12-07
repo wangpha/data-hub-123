@@ -4716,6 +4716,40 @@ def do_merge_summary(args) -> int:
     low_conf = _check_low_confidence(out_dir, threshold=0.7)
     log(f"[防线5] 低置信度归档：{low_conf.get('lowCount', 0)} 条（只归档、不删改）")
 
+    # ---------- ⑨a-2 内容完整性：声明有回复但产物零内容 = 空壳帖 ----------
+    # ⚠ 2026-12-08 根因修复（用户实测「341 期内容少三分之二」）：
+    #   五道防线全绿却丢了 64% 的回复 —— 因为防线1 只核对「帖子 id 在不在」，
+    #   完全不看「帖子里有没有内容」。实测 341 期 357 帖是空壳
+    #   （commentsAll 为空但源站声明有回复），防线1 判「无缺失」。
+    #
+    #   现在补一道：逐帖比对「源站声明回复数 vs 产物 commentsAll 条数」，
+    #   空壳帖（声明 ≥10 条但产物 0 条）单独计数并**判失败**——
+    #   这类帖不可能是我方正常采集的结果，只可能是补抓造空壳或分片整片缺失。
+    #   阈值取 10：声明 1-9 条的小帖，源站多为纯灌水（"666666"），过滤后为空属正常。
+    _declared_map = (plan.get("postHashes") or {})
+    _shell_threshold = 10
+    shells: list[dict] = []
+    for _p in merged:
+        _aid = int(_p.get("articleId") or 0)
+        _decl = int((_declared_map.get(str(_aid)) or {}).get("replyPoint") or 0)
+        if _decl < _shell_threshold:
+            continue
+        _got = len(_p.get("commentsAll") or _p.get("replies") or [])
+        if _got == 0:
+            shells.append({"articleId": _aid, "declared": _decl, "got": 0})
+    log(
+        f"[防线5] 内容完整性：声明回复≥{_shell_threshold} 条却零内容的空壳帖 "
+        f"{len(shells)} 个"
+        + ("  ✅" if not shells else f"  ❌ 样本 {shells[:5]}")
+    )
+    if shells:
+        passed = False
+        _guard.save_json(
+            work / "audit" / f"shell_posts_{source}.json",
+            {"source": source, "period": period, "count": len(shells),
+             "posts": shells[:200], "ts": _beijing_now_iso()},
+        )
+
     # ---------- ⑨b 产物齐全硬校验（按源，缺一即失败）----------
     # ⚠ 2026-11-20 根因修复：原来把 aocai 特有的「论坛原帖.html」列进通用清单，
     # 导致 tuku 合并误报「产物缺失」→ 合并 tuku 失败（run 44767982757）。
