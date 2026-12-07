@@ -2866,7 +2866,7 @@ REQUIRED_PRODUCTS = (
     "users.csv", "users.json",
     "validation.json",
     "全站文字版.html", "全站文字版.json", "全站文字版.txt",
-    "六合_看板.html", "六合_结构化.xlsx",
+    "123收集_看板.html", "123收集_结构化.xlsx",
     "当期文字版.txt", "文字版.html", "文字版.txt",
 )
 
@@ -4582,7 +4582,11 @@ def do_merge_summary(args) -> int:
     # ⚠ 2026-11-20 根因修复：原来把 aocai 特有的「论坛原帖.html」列进通用清单，
     # 导致 tuku 合并误报「产物缺失」→ 合并 tuku 失败（run 44767982757）。
     _REQUIRED_PRODUCTS = required_products_of(source)
-    _missing_products = [n for n in _REQUIRED_PRODUCTS if not (out_dir / n).exists()]
+    # 2026-12-07：产物改名后，历史期仍是旧文件名 → 用兼容查找，避免误报缺失。
+    from cloud import _reconcile as _rec
+    _missing_products = [
+        n for n in _REQUIRED_PRODUCTS if _rec._present_path(out_dir, n) is None
+    ]
     log(f"[merge-summary] 产物清单：{len(_REQUIRED_PRODUCTS) - len(_missing_products)}"
         f"/{len(_REQUIRED_PRODUCTS)} 齐全"
         + (f"；缺 {_missing_products}" if _missing_products else ""))

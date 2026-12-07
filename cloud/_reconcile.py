@@ -1579,8 +1579,8 @@ def load_products(out_dir: Path) -> tuple[dict, list[dict]]:
 #: 文档 3.5 的 21 个产物（作为**参照清单**保留）
 PRODUCTS_DOC_21 = [
     "users.json", "posts.json", "replies.json", "claims.json", "ocr.json",
-    "全站文字版.json", "全站文字版.html", "全站文字版.txt", "六合_看板.html",
-    "六合_结构化.xlsx", "claims.csv", "ocr.csv", "replies.csv", "posts.csv",
+    "全站文字版.json", "全站文字版.html", "全站文字版.txt", "123收集_看板.html",
+    "123收集_结构化.xlsx", "claims.csv", "ocr.csv", "replies.csv", "posts.csv",
     "users.csv", "论坛原帖.html", "report.html", "report.md", "validation.json",
     "run_meta.json", "manifest.json",
 ]
@@ -1592,8 +1592,8 @@ PRODUCTS_DOC_21 = [
 #: 文档 3.5 列的 21 项里，`report.html` 是**GUI 侧**产物，CLI 三源都不生成。
 PRODUCTS_CLI_CORE = [
     "users.json", "users.csv", "posts.json", "posts.csv", "replies.json", "replies.csv",
-    "claims.json", "claims.csv", "ocr.json", "ocr.csv", "六合_看板.html",
-    "六合_结构化.xlsx", "论坛原帖.html", "report.md", "validation.json",
+    "claims.json", "claims.csv", "ocr.json", "ocr.csv", "123收集_看板.html",
+    "123收集_结构化.xlsx", "论坛原帖.html", "report.md", "validation.json",
     "run_meta.json", "manifest.json",
 ]
 PRODUCTS_SITE_TEXT = ["全站文字版.json", "全站文字版.html", "全站文字版.txt"]
@@ -1604,7 +1604,7 @@ PRODUCTS_TUKU = [
     "users.json", "users.csv", "posts.json", "posts.csv", "replies.json", "replies.csv",
     "claims.json", "claims.csv", "ocr.json", "ocr.csv", "全站文字版.json",
     "全站文字版.html", "全站文字版.txt", "文字版.html", "文字版.txt", "当期文字版.txt",
-    "六合_看板.html", "六合_结构化.xlsx", "report.md", "validation.json",
+    "123收集_看板.html", "123收集_结构化.xlsx", "report.md", "validation.json",
     "run_meta.json", "manifest.json",
 ]
 
@@ -1621,7 +1621,27 @@ PRODUCTS_GUI_ONLY_BY_SOURCE = {
     "tuku": [],
 }
 
-#: 兼容旧名字
+#: 产物改名兼容（2026-12-07）：新名 ← 旧名。
+#: 云端已产出的历史期用的是旧文件名；改名后校验旧期时必须仍能通过，
+#: 否则「合并旧期」会误报产物缺失。
+_LEGACY_PRODUCT_ALIASES = {
+    "123收集_看板.html": "六合_看板.html",
+    "123收集_结构化.xlsx": "六合_结构化.xlsx",
+}
+
+
+def _present_path(out_dir: Path, name: str) -> Path | None:
+    """返回实际存在的产物路径：新名优先，旧名兜底。"""
+    p = out_dir / name
+    if p.exists() and p.stat().st_size > 0:
+        return p
+    legacy = _LEGACY_PRODUCT_ALIASES.get(name)
+    if legacy:
+        q = out_dir / legacy
+        if q.exists() and q.stat().st_size > 0:
+            return q
+    return None
+
 
 
 def check_products(out_dir: Path, source: str = "dahkg") -> dict:
@@ -1629,10 +1649,10 @@ def check_products(out_dir: Path, source: str = "dahkg") -> dict:
     gui_only = PRODUCTS_GUI_ONLY_BY_SOURCE.get(source, [])
     present, missing, sizes = [], [], {}
     for name in expected_names:
-        p = out_dir / name
-        if p.exists() and p.stat().st_size > 0:
+        found = _present_path(out_dir, name)
+        if found is not None:
             present.append(name)
-            sizes[name] = p.stat().st_size
+            sizes[name] = found.stat().st_size
         else:
             missing.append(name)
     gui_present = [n for n in gui_only if (out_dir / n).exists()]
