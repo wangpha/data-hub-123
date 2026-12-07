@@ -4722,32 +4722,48 @@ def do_merge_summary(args) -> int:
     #   完全不看「帖子里有没有内容」。实测 341 期 357 帖是空壳
     #   （commentsAll 为空但源站声明有回复），防线1 判「无缺失」。
     #
-    #   现在补一道：逐帖比对「源站声明回复数 vs 产物 commentsAll 条数」，
-    #   空壳帖（声明 ≥10 条但产物 0 条）单独计数并**判失败**——
-    #   这类帖不可能是我方正常采集的结果，只可能是补抓造空壳或分片整片缺失。
-    #   阈值取 10：声明 1-9 条的小帖，源站多为纯灌水（"666666"），过滤后为空属正常。
+    #   判据必须能区分两种「commentsAll 为空」：
+    #     ① 抓到了，但全是灌水（"666666" / "👍👍👍"）被过滤 → **正常**，不能判失败
+    #        实测帖 1561553：声明 100 条、实抓 107 条、过滤后 0 条
+    #     ② 根本没抓到（补抓造空壳 / 分片整片缺失）→ **数据缺失**，必须判失败
+    #   区分依据是产物里的 `replyStats.fetched`（本轮新增，见 core/forum.py）。
+    #   老产物没有这个字段时退回保守判定：只报数量、不判失败（避免误杀历史期）。
     _declared_map = (plan.get("postHashes") or {})
     _shell_threshold = 10
     shells: list[dict] = []
+    unknown: int = 0
     for _p in merged:
         _aid = int(_p.get("articleId") or 0)
         _decl = int((_declared_map.get(str(_aid)) or {}).get("replyPoint") or 0)
         if _decl < _shell_threshold:
             continue
         _got = len(_p.get("commentsAll") or _p.get("replies") or [])
-        if _got == 0:
-            shells.append({"articleId": _aid, "declared": _decl, "got": 0})
+        if _got > 0:
+            continue
+        _rs = _p.get("replyStats") or {}
+        if not isinstance(_rs, dict) or "fetched" not in _rs:
+            # 无抓取统计 → 无法区分，只计数不判失败（保守）
+            unknown += 1
+            continue
+        _fetched = int(_rs.get("fetched") or 0)
+        if _fetched == 0:
+            # 真没抓到 → 空壳
+            shells.append(
+                {"articleId": _aid, "declared": _decl, "fetched": 0, "kept": 0}
+            )
+        # else：抓到了但全被过滤 → 正常，不判失败
     log(
-        f"[防线5] 内容完整性：声明回复≥{_shell_threshold} 条却零内容的空壳帖 "
+        f"[防线5] 内容完整性：声明回复≥{_shell_threshold} 条却**一条没抓到**的空壳帖 "
         f"{len(shells)} 个"
         + ("  ✅" if not shells else f"  ❌ 样本 {shells[:5]}")
+        + (f"；另有 {unknown} 帖无抓取统计（老产物，只报不判）" if unknown else "")
     )
     if shells:
         passed = False
         _guard.save_json(
             work / "audit" / f"shell_posts_{source}.json",
             {"source": source, "period": period, "count": len(shells),
-             "posts": shells[:200], "ts": _beijing_now_iso()},
+             "unknown": unknown, "posts": shells[:200], "ts": _beijing_now_iso()},
         )
 
     # ---------- ⑨b 产物齐全硬校验（按源，缺一即失败）----------
