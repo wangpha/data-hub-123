@@ -15,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-WF = Path(r"D:\qode工作区\work\cloud_build\crawl.sharded.yml")
+WF = Path(__file__).resolve().parents[1] / "work" / "cloud_build" / "crawl.sharded.yml"
 SRCS = ("dahkg", "aocai", "tuku")
 
 d = yaml.safe_load(WF.read_text(encoding="utf-8"))

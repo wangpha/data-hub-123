@@ -81,7 +81,7 @@ def _ensure_core_importable() -> None:
     """把 `core` 包放进 sys.path。
 
     优先级：
-      1. 环境变量 HUB_CORE_PATH 指定的目录（本地开发指向 D:\\qode工作区）；
+      1. 环境变量 HUB_CORE_PATH 指定的目录（本地开发时指向工作区根）；
       2. 本文件同级的 `core/`（公开仓库里是 .pyc 二进制版）；
       3. 当前工作目录（本地从工作区根跑时）。
     """

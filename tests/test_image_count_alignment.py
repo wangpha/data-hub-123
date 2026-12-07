@@ -35,7 +35,20 @@ _REPO = Path(__file__).resolve().parents[1]
 #   → 测到的是旧代码（工作区 cloud/_reconcile.py 比仓库旧一天）。
 #   所以：仓库路径 insert(0) 在最前；工作区路径 insert 到**末尾**（只作为 core 的兜底）。
 sys.path.insert(0, str(_REPO))
-_WORKSPACE_SRC = Path(r"D:\qode工作区")
+
+
+def _find_workspace_src() -> Path:
+    """向上找含 core/ 源码的目录（仓库里只有 cloud/core/*.pyc）。
+
+    不用数层级：测试既可能在仓库内跑，也可能在工作区里跑，
+    固定 parents[N] 在两种布局下必有一个算错。
+    """
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "core" / "dahkg.py").is_file():
+            return parent
+    return Path(__file__).resolve().parents[1]
+
+_WORKSPACE_SRC = _find_workspace_src()
 if (_WORKSPACE_SRC / "core" / "scraper.py").exists():
     sys.path.append(str(_WORKSPACE_SRC))
 else:

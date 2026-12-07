@@ -29,9 +29,20 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 # ⚠ 2026-12-05：仓库里 `core/` 只有编译产物（cloud/core/*.pyc），没有 .py 源码；
 #   本测试要 import core.ocr 的**源码**（需读写模块级状态），
-#   所以源码目录回退到工作区 `D:\qode工作区`（那里有 core/*.py）。
+#   所以源码目录回退到工作区（那里有 core/*.py）。
 #   只影响「本地跑单测」；云端跑的是 cloud/core/*.pyc，不受影响。
-_WORKSPACE_SRC = Path(r"D:\qode工作区")
+def _find_workspace_src() -> Path:
+    """向上找含 core/ 源码的目录（仓库里只有 cloud/core/*.pyc）。
+
+    不用数层级：测试既可能在仓库内跑，也可能在工作区里跑，
+    固定 parents[N] 在两种布局下必有一个算错。
+    """
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "core" / "dahkg.py").is_file():
+            return parent
+    return Path(__file__).resolve().parents[1]
+
+_WORKSPACE_SRC = _find_workspace_src()
 if (_WORKSPACE_SRC / "core" / "ocr.py").exists():
     sys.path.insert(0, str(_WORKSPACE_SRC))
 else:

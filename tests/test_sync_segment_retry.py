@@ -41,8 +41,8 @@ from pathlib import Path
 
 import pytest
 
-_REPO = Path(__file__).resolve().parents[2]   # work/repo/liuhe-collect 或工作区根
-_WORKSPACE = Path(r"D:\qode工作区")
+_REPO = Path(__file__).resolve().parents[2]   # 仓库根或工作区根
+_WORKSPACE = Path(__file__).resolve().parents[1]
 if not (_WORKSPACE / "core" / "cloud_sync.py").exists():
     pytest.skip("找不到 core/cloud_sync.py", allow_module_level=True)
 sys.path.insert(0, str(_WORKSPACE))

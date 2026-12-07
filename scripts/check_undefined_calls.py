@@ -2,7 +2,7 @@ import ast, sys
 from pathlib import Path
 
 problems = []
-for f in sorted(Path(r"D:\qode工作区\cloud").glob("*.py")):
+for f in sorted(Path(__file__).resolve().parents[1] / "cloud".glob("*.py")):
     tree = ast.parse(f.read_text(encoding="utf-8"))
     defined = set(dir(__builtins__)) | {"__file__", "__name__", "__doc__"}
     for node in ast.walk(tree):
@@ -28,7 +28,7 @@ for f in sorted(Path(r"D:\qode工作区\cloud").glob("*.py")):
             nm = node.func.id
             if nm not in defined and not nm.startswith("_builtin"):
                 problems.append(f"{f.name}:{node.lineno}: 调用了未定义的名字 {nm}")
-print(f"检查 {len(list(Path(r'D:/qode工作区/cloud').glob('*.py')))} 个模块")
+print(f"检查 {len(list(Path(__file__).resolve().parents[1] / 'cloud'.glob('*.py')))} 个模块")
 if problems:
     for x in problems[:20]:
         print("  ⚠", x)

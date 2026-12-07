@@ -31,7 +31,7 @@ from pathlib import Path
 
 import pytest
 
-_REPO = Path(r"D:\qode工作区\work\repo\liuhe-collect")
+_REPO = Path(__file__).resolve().parents[1]
 _CRAWL = _REPO / ".github" / "workflows" / "crawl.yml"
 _ALARM = _REPO / ".github" / "workflows" / "alarm.yml"
 _PUBLISH = _REPO / "cloud" / "publish_store.py"
