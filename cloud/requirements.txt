@@ -1,4 +1,4 @@
-# 六合采集器 · 云端采集依赖
+# 123收集 · 云端采集依赖
 #
 # 钉死原则：只钉「影响输出结果」的包（OCR 模型/算子、xlsx 写入、加解密、HTTP 客户端），
 # 传递依赖（certifi / urllib3 / python-dateutil / charset-normalizer）**不钉** ——
