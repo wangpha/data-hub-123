@@ -2120,6 +2120,68 @@ def _fetch_missing_row(source: str, aid: int, period: int) -> dict | None:
         return None
 
 
+def _refetch_full_post(source: str, aid: int, period: int) -> dict | None:
+    """按 id 重新完整抓一帖（详情 + 回复 + 归一化），供 merge 补抓 unfinished 用。
+
+    ## 为什么不能复用 `_fetch_missing_row` + `build_post`
+    2026-12-08 实测 341 期：分片预算截断遗留 189 帖，merge 走
+    `build_post(_row_dahkg(raw, period), None)` 补齐，日志打「成功 189/189」。
+    但那 189 帖是**空壳**：
+      · `_row_dahkg` 输出里没有 `pictureList`，`build_post` 的图片只从
+        `detail["images"]` 或 `item["pictureList"]` 取 → **0 张图**
+      · `build_post` 不抓回复 → **0 条评论**
+      · 正文 `text` 只剩 zhaiyao 兜底
+    防线1 只核对帖子 id 是否存在，于是判「无缺失」，
+    而用户下载到的 Excel 里这 189 帖（15%）的评论/回复图/图内文字全没了。
+
+    本函数走**与分片采集完全相同的模块入口**，保证补出来的帖和正常采到的帖逐字段一致。
+    失败返回 None（调用方如实记进 unfinished/失败清单，不伪造空壳）。
+    """
+    if source == "dahkg":
+        from core import dahkg
+
+        raw = dahkg.fetch_detail(int(aid)) or {}
+        if not raw:
+            return None
+        row = _row_dahkg(raw, period)
+        posts, _stats = dahkg.collect_posts([row], period, workers=1)
+        return posts[0] if posts else None
+
+    if source == "aocai":
+        from core import forum as _fm
+
+        row = _fetch_missing_row("aocai", int(aid), period)
+        if not row:
+            return None
+        tid = int(row.get("tid") or aid)
+        thread = _fm.fetch_thread_detail(
+            tid, int(row.get("userid") or 0), include_replies=True, delay=0.0
+        )
+        if not thread:
+            return None
+        return _fm.normalize_thread(row, thread, period, include_replies=True)
+
+    # tuku
+    from core import scraper as _sm
+
+    raw = _sm.api_get("/unite49/h5/article/detail", {"articleId": int(aid)}) or {}
+    for wrapper in ("data", "result", "article"):
+        if isinstance(raw.get(wrapper), dict):
+            raw = raw[wrapper]
+            break
+    if not raw:
+        return None
+    row = _row_tuku(raw, period)
+    detail = _sm.process_detail(row, raw, None)
+    post = _sm.build_post(row, detail)
+    if not post:
+        return None
+    comments = _sm.fetch_post_comments(post, 0.0) or []
+    post["replies"] = comments
+    post["commentsAll"] = comments
+    return post
+
+
 def _fill_missing_items(source: str, picked: list[dict], planned_ids, period: int, log) -> tuple[list[dict], list[int]]:
     """把「planned_ids 里有、picked 里没有」的帖按 id 补齐。返回 (新 items, 补不上的 id 列表)。"""
     if not planned_ids:
@@ -2630,6 +2692,18 @@ def _pick_within_budget(
 
     ## 保守兜底
     hit_rate 未知（0）时退化为旧行为（全按未命中算），保证安全。
+
+    ## ⚠ 2026-12-08 根因修复（用户实测「341 期内容少三分之二」）
+    上面那段「按 cost 升序挑」有一个致命副作用：**越重的帖越晚被挑**，
+    所以一旦预算不够，被丢进 unfinished 的**全是内容最多的帖**。
+    实测 341 期 shard0（plan 真实数据复算）：
+        154 帖合计 2477 图，容量 1080 图
+        按升序挑 → 取走 147 帖只覆盖 1065 图，丢掉 7 帖却占 1412 图（57%）
+    而 merge 是 summary 模式（不重采集图片/OCR），这 57% 的内容直接消失
+    → 整期图片 OCR 4709 张，而计划 19170 张。
+
+    修法：**按「单位成本覆盖的图数」降序挑**，即优先保住内容密度高的帖，
+    让截断损失落在最轻的帖上；同时截断比例超过阈值时**显式告警**（不静默）。
     """
     if per_image_seconds <= 0 or budget_seconds <= 0 or not ids:
         return list(ids), []
@@ -2641,7 +2715,9 @@ def _pick_within_budget(
     taken: list[int] = []
     rest: list[int] = []
     acc = 0.0
-    for aid in sorted(ids, key=lambda x: cost.get(x, 1)):
+    # 排序口径：先按「图数」降序 —— 同样的预算优先保住内容多的帖，
+    # 让 unfinished 落在最轻的帖上（旧实现按 cost 升序，恰好相反）。
+    for aid in sorted(ids, key=lambda _a: (-int(cost.get(_a, 1)), _a)):
         est = max(1, cost.get(aid, 1)) * eff_sec
         if acc + est > usable:
             rest.append(aid)
@@ -3053,7 +3129,7 @@ def _annotate_hit_rate(out_dir: Path, meta: dict, shard_stats: dict, log) -> Non
 
     hrs = list((shard_stats or {}).get("ocrHitRates") or [])
     if not hrs:
-        return
+        return None
     hrs.sort()
     median = hrs[len(hrs) // 2]
     e2es = list((shard_stats or {}).get("ocrEffectiveSecs") or [])
@@ -3080,6 +3156,14 @@ def _annotate_hit_rate(out_dir: Path, meta: dict, shard_stats: dict, log) -> Non
         f"{len(hrs)} 片），假设值 {_budget.HIT_RATE_HISTORY * 100:.0f}%"
         f" → delta {median - _budget.HIT_RATE_HISTORY:+.3f}"
     )
+    # ⚠ 2026-12-08 根因修复（用户实测「341 期内容少三分之二」）：
+    #   上面只把命中率写进 run_meta（随产物走，下一轮 plan 读不到），
+    #   预算永远按固定 HIT_RATE_HISTORY=35% 估算。
+    #   而实测分片 OCR 命中率是 87%（`[OCR] 完成 149 张：新识别 20，缓存命中 129`），
+    #   35% → 每图有效 1.000 秒（几乎全按未命中算），
+    #   87% → 每图有效约 0.18 秒。两者差 5.5 倍 → 容量被低估 5.5 倍 → 系统性截断。
+    #   现在把实测命中率落盘到 state（随数据仓提交），下一轮 plan 直接读用。
+    return median
 
 
 def _summarize_shards(work: Path, source: str, log) -> dict:
@@ -3345,7 +3429,30 @@ def do_shard(args) -> int:
             [cache_dir, work / "ocr-cache"] if cache_dir else [work / "ocr-cache"]
         )
         cpu = _budget.read_cpu_model_name()
-        budget_est = _budget.estimate_effective_seconds(cpu, cached, total_imgs)
+        # ⚠ 2026-12-08 根因修复（用户实测「341 期内容少三分之二」）：
+        #   原来无条件用模块常量 HIT_RATE_HISTORY=35% 估算，而实测各片命中率
+        #   常年在 80-90%（341 期分片日志：`[OCR] 完成 149 张：新识别 20，缓存命中 129`）。
+        #   35% → effective ≈ 1.000 秒/图（几乎全按未命中算）；
+        #   87% → effective ≈ 0.18 秒/图。差 5.5 倍 → 分片容量被低估 5.5 倍
+        #   → 每片只挑 137 帖、丢 63% 的图 → merge 是 summary 模式补不回来。
+        #
+        #   现在：优先用上一轮 merge 落盘的**实测命中率**（state/hitrate_<源>.json），
+        #   没有才退回常量。命中率越高 → effective 越低 → 容量越大 → 少截断。
+        #   注意方向性：这里调高命中率会让容量变大，所以只在有实测值时才用，
+        #   且用 min(实测, 0.95) 防止拿满命中率把容量算成无限。
+        _hr_measured = None
+        try:
+            _hr_data = _guard.load_json(_resolve_state_dir(args, work) / f"hitrate_{source}.json", {})
+            if isinstance(_hr_data, dict):
+                _hr_v = _hr_data.get("hitRate")
+                if _hr_v is not None:
+                    _hr_measured = max(0.0, min(0.95, float(_hr_v)))
+        except Exception as _exc:  # noqa: BLE001 - 读不到就用常量，不影响主流程
+            log(f"[shard] ⚠ 读实测命中率失败（沿用假设值）：{type(_exc).__name__}: {_exc}")
+        budget_est = _budget.estimate_effective_seconds(
+            cpu, cached, total_imgs, hit_rate_history=_hr_measured
+        )
+        budget_est["hit_rate_measured"] = _hr_measured
         budget_est["cached"] = cached
         budget_est["total_images"] = total_imgs
         shard_to, merge_to = _budget.timeouts_from_env()
@@ -3361,9 +3468,10 @@ def do_shard(args) -> int:
         #     · 缓存池 N 条（全局可复用的 OCR 结果总量）
         #     · 按假设命中率 X% 估算（仅用于耗时预算，保守方向）
         #   真实本片复用数由 [OCR] 行的「缓存命中 Y」上报（见 diag 探针）。
+        _hr_src = "上一轮实测" if budget_est.get("hit_rate_measured") is not None else "假设值"
         log(
             f"[shard] 本片 {total_imgs} 图；缓存池 {cached} 条可复用 OCR 结果"
-            f"（全局共享，非本片命中数）；按假设命中率 "
+            f"（全局共享，非本片命中数）；按{_hr_src}命中率 "
             f"{budget_est['hit_rate'] * 100:.0f}% 估算，有效 "
             f"{budget_est['effective']:.3f} 秒/次，"
             f"预计 {total_imgs * budget_est['effective'] / 60:.1f} 分钟"
@@ -3385,10 +3493,28 @@ def do_shard(args) -> int:
                 budget_seconds=budget_dec["shard_capacity"] * _miss + 60.0,
                 hit_rate=_hr,
             )
+            _taken_imgs = sum(max(1, int(cost.get(a, 1))) for a in taken)
+            _rest_imgs = sum(max(1, int(cost.get(a, 1))) for a in rest_ids)
             log(
                 f"[shard] ⏱ 分片容量内只能处理 {len(taken)} 帖（{budget_dec['shard_capacity']} 图），"
                 f"剩余 {len(rest_ids)} 帖写入 unfinished_{source}_{shard_index}.json 交 merge 补抓"
             )
+            # ⚠ 2026-12-08 根因修复（用户实测「341 期内容少三分之二」）：
+            #   原来这里只报「帖数」，不报「图数」，而且截断后 merge 是 summary 模式
+            #   （不重采集图片/OCR）→ 被截断帖的图**永久缺失**，日志却看不出损失量。
+            #   实测 341 期 8 片合计：计划 28784 图，分片只取走 10705 图（37%），
+            #   截断 18079 图（63%）全部无人 OCR → 整期图片 OCR 仅 4709 张。
+            #   现在把图数损失明确打出来，超阈值直接给 ::warning（进 Step Summary）。
+            _rest_ratio = _rest_imgs / max(1, _taken_imgs + _rest_imgs)
+            log(
+                f"[shard] ⏱ 图数口径：取走 {_taken_imgs} 图 / 截断 {_rest_imgs} 图"
+                f"（截断占本片 {_rest_ratio * 100:.1f}%）"
+            )
+            if _rest_ratio > 0.25:
+                log(
+                    f"::warning::分片 {source}#{shard_index} 因预算截断丢弃 {_rest_ratio * 100:.0f}% 的图片"
+                    f"（{_rest_imgs} 图），这些内容只能靠 merge 补抓 —— 若 merge 是 summary 模式则永久缺失"
+                )
             _guard.save_json(
                 work / "unfinished" / f"unfinished_{source}_{shard_index}.json",
                 {
@@ -3994,22 +4120,25 @@ def do_merge_summary(args) -> int:
                     if not _row:
                         _fail_unf.append(int(_aid))
                         continue
-                    # 列表行 → post 字典（复用 core 的 build_post）
+                    # ⚠ 2026-12-08 根因修复（用户实测「341 期内容少三分之二」）：
+                    #   原来这里走 `build_post(_row, None)` —— 详情传 None。
+                    #   而 `_row_dahkg()` 输出的字段是 `_raw` + 顶层 11 字段，
+                    #   **没有 `pictureList`**，`build_post` 的
+                    #   `images = detail.get("images") or images_from_picture_list(item.get("pictureList"))`
+                    #   → 两条都空 → **0 张图**；`text` 也只剩 zhaiyao 兜底；
+                    #   更致命的是**完全没有回复**（replies 需要单独抓）。
+                    #
+                    #   实测 341 期：分片遗留 189 帖全部走这条路「补抓成功 189/189」，
+                    #   但它们都是空壳 —— 防线1 只核对帖子 id 存在，所以判「无缺失」，
+                    #   实际这 189 帖（占 15%）的评论/回复图/图内文字全丢。
+                    #
+                    #   修法：按源走**各自模块的完整抓取**（详情 + 回复 + 归一化），
+                    #   与分片采集同一条代码路径，绝不手搓空壳。
                     try:
-                        if source == "dahkg":
-                            from core import forum as _fm2
-
-                            _post = _fm2.build_post_from_row(_row) if hasattr(
-                                _fm2, "build_post_from_row") else None
-                            if _post is None:
-                                _post = _scraper.build_post(_row, None)
-                        elif source == "aocai":
-                            _post = _scraper.build_post(_row, None)
-                        else:
-                            _post = _scraper.build_post(_row, None)
+                        _post = _refetch_full_post(source, int(_aid), period)
                     except Exception as _exc:  # noqa: BLE001
                         log(
-                            f"[merge-summary] ⚠ unfinished#{_aid} 转 post 失败："
+                            f"[merge-summary] ⚠ unfinished#{_aid} 补抓失败："
                             f"{type(_exc).__name__}: {_exc}"
                         )
                         _fail_unf.append(int(_aid))
@@ -5162,7 +5291,27 @@ def do_merge_summary(args) -> int:
     meta["textReportKnownDiff"] = known_diff
     meta["durationSec"] = round(_time.time() - started, 2)
     meta["rebuildDurationSec"] = round(rebuild_sec, 2)
-    _annotate_hit_rate(out_dir, meta, _shard_stats, log)
+    _hr_median = _annotate_hit_rate(out_dir, meta, _shard_stats, log)
+    if _hr_median is not None and passed:
+        # 把本轮实测命中率落盘到 state（随数据仓提交），下一轮 plan 直接读用。
+        try:
+            _guard.save_json(
+                _resolve_state_dir(args, work) / f"hitrate_{source}.json",
+                {
+                    "_period": period,
+                    "_updatedAt": _beijing_now_iso(),
+                    "_note": "本轮各分片 OCR 缓存命中率中位数（实测），供下一轮预算估算使用",
+                    "_writtenBy": "do_merge_summary",
+                    "hitRate": round(float(_hr_median), 4),
+                    "shards": len(list((_shard_stats or {}).get("ocrHitRates") or [])),
+                },
+            )
+            log(
+                f"[merge-summary] 已落盘实测命中率 hitrate_{source}.json："
+                f"{float(_hr_median) * 100:.0f}%（供下一轮预算估算）"
+            )
+        except Exception as _exc:  # noqa: BLE001
+            log(f"[merge-summary] ⚠ 写命中率基线失败（不影响产物）：{type(_exc).__name__}: {_exc}")
     _guard.save_json(out_dir / "run_meta.json", meta)
     log(f"[merge-summary] 已知差异标注：{known_diff}")
 
