@@ -31,7 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 DATA_REPO = "https://github.com/wangpha/liuhe-data.git"
-APP_NAME = "六合采集器"
+APP_NAME = "123收集"
 
 #: 数据仓里的源目录名 -> (本地子目录名, 源 ID)
 SOURCE_MAP = {
@@ -259,7 +259,7 @@ def main(argv=None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--rebuild", action="store_true", help="补齐后重新生成报表")
     parser.add_argument("--repo-url", default=DATA_REPO, help="数据仓地址（测试时可指向本地仓）")
-    parser.add_argument("--work", default="", help="缓存工作目录（默认 %%LOCALAPPDATA%%\\六合采集器\\cloud-sync）")
+    parser.add_argument("--work", default="", help="缓存工作目录（默认 %%LOCALAPPDATA%%\\123收集\\cloud-sync）")
     args = parser.parse_args(argv)
 
     dest = Path(args.dest) if args.dest else default_dest()
