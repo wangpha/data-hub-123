@@ -1,0 +1,173 @@
+name: 源站并发探针
+
+# 只做一件事：在 **GitHub runner 上**实测图床的真实吞吐与并发悬崖。
+#
+# 为什么必须实测（2026-12-09 用户要求「不要靠猜，要从根本解决」）：
+#   本地实测（Windows，1 个出口 IP）：
+#     并发 12 → 5.73 张/s   并发 40 → 3.06 张/s（全成功）
+#     并发 48 → 1.31 张/s（46 张 SSLError）   并发 84 → 全 SSLError
+#   CI 实测（验证轮 48126236180 分片 dahkg#0）：
+#     363 张图 → downloaded 153 / error 135（其中 102 张「服务端滴流」）
+#     吞吐 0.138 张/s，比本地慢 **41 倍**
+#
+#   两个数字对不上，说明「源站慢」不足以解释 CI —— 必须分清是
+#     (A) GitHub runner 到该国内源站的网络路径本身慢（与并发无关）
+#     (B) 我们把源站打爆了（与并发有关，跨 runner 累加）
+#   这两者的修法完全相反，所以必须先测出来，不能猜。
+#
+# 本 workflow 分两个 job：
+#   probe_single  : 单 runner 依次跑 1/4/8/12/16 并发 → 回答 (A) 与单 IP 悬崖
+#   probe_multi   : 14 个 runner **同时**跑固定并发 → 回答 (B) 跨 IP 累加是否打爆
+
+on:
+  workflow_dispatch:
+    inputs:
+      urls_file:
+        description: "URL 列表（仓库内相对路径）"
+        required: false
+        default: "tests/fixtures/probe_urls.txt"
+      multi_workers:
+        description: "probe_multi 每个 runner 的并发数"
+        required: false
+        default: "12"
+
+jobs:
+  probe_single:
+    name: 单 runner 并发扫描
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 安装依赖
+        working-directory: repo
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install requests
+      - name: 扫描并发 1/4/8/12/16
+        working-directory: repo
+        env:
+          URLS: ${{ github.event.inputs.urls_file }}
+        run: |
+          python - <<'PY'
+          import concurrent.futures as cf, os, time, collections, urllib.request
+          path = os.environ.get("URLS") or "tests/fixtures/probe_urls.txt"
+          urls = [l.strip() for l in open(path, encoding="utf-8") if l.strip()]
+          print(f"样本 {len(urls)} 张", flush=True)
+          H = {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                            "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+              "Referer": "https://www.53040qq.com/",
+              "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+          }
+
+          def one(u):
+              t = time.time()
+              try:
+                  r = urllib.request.urlopen(urllib.request.Request(u, headers=H), timeout=30)
+                  b = r.read()
+                  return ("ok", len(b), time.time() - t)
+              except urllib.error.HTTPError as e:
+                  return (f"http{e.code}", 0, time.time() - t)
+              except Exception as e:
+                  return (f"{type(e).__name__}", 0, time.time() - t)
+
+          for w in (1, 4, 8, 12, 16):
+              time.sleep(3)          # 让源站从上一档恢复
+              t = time.time()
+              with cf.ThreadPoolExecutor(max_workers=w) as ex:
+                  rs = list(ex.map(one, urls))
+              el = time.time() - t
+              c = collections.Counter(r[0] for r in rs)
+              ts = sorted(r[2] for r in rs)
+              tot = sum(r[1] for r in rs)
+              print(
+                  f"[probe] 并发{w:<3d} {el:6.1f}s 吞吐 {len(urls)/el:5.2f} 张/s "
+                  f"单张 中位 {ts[len(ts)//2]:5.2f}s max {ts[-1]:6.2f}s "
+                  f"下载 {tot/1048576:.1f}MB {dict(c)}",
+                  flush=True,
+              )
+          PY
+
+  probe_multi:
+    name: 14 runner 同时打（并发 ${{ github.event.inputs.multi_workers }}）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 安装依赖
+        working-directory: repo
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install requests
+      - name: 记录起点后齐射
+        working-directory: repo
+        env:
+          URLS: ${{ github.event.inputs.urls_file }}
+          WORKERS: ${{ github.event.inputs.multi_workers }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # ⚠ 必须「齐射」：14 个 runner 各自装依赖耗时不同，
+          #   装完就跑等于错开打，测不出跨 IP 累加效应。
+          #   所以先等到同一个绝对时刻（UTC 整分 + 90 秒）再开火。
+          python - <<'PY'
+          import concurrent.futures as cf, os, time, collections, urllib.request, datetime
+          path = os.environ.get("URLS") or "tests/fixtures/probe_urls.txt"
+          w = int(os.environ.get("WORKERS") or 12)
+          shard = int(os.environ.get("SHARD") or 0)
+          urls = [l.strip() for l in open(path, encoding="utf-8") if l.strip()]
+          H = {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                            "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+              "Referer": "https://www.53040qq.com/",
+              "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+          }
+
+          def one(u):
+              t = time.time()
+              try:
+                  r = urllib.request.urlopen(urllib.request.Request(u, headers=H), timeout=30)
+                  b = r.read()
+                  return ("ok", len(b), time.time() - t)
+              except urllib.error.HTTPError as e:
+                  return (f"http{e.code}", 0, time.time() - t)
+              except Exception as e:
+                  return (f"{type(e).__name__}", 0, time.time() - t)
+
+          # 齐射：等到下一个「整分 + 90 秒」
+          now = datetime.datetime.now(datetime.timezone.utc)
+          fire = (now + datetime.timedelta(minutes=1)).replace(second=90, microsecond=0)
+          wait = (fire - now).total_seconds()
+          print(f"[probe] shard{shard} 等 {wait:.0f}s 到 {fire.isoformat()} 齐射", flush=True)
+          if wait > 0:
+              time.sleep(wait)
+
+          t = time.time()
+          with cf.ThreadPoolExecutor(max_workers=w) as ex:
+              rs = list(ex.map(one, urls))
+          el = time.time() - t
+          c = collections.Counter(r[0] for r in rs)
+          ts = sorted(r[2] for r in rs)
+          print(
+              f"[probe] shard{shard:<2d} 并发{w} {el:6.1f}s 吞吐 {len(urls)/el:5.2f} 张/s "
+              f"中位 {ts[len(ts)//2]:5.2f}s max {ts[-1]:6.2f}s {dict(c)}",
+              flush=True,
+          )
+          PY
