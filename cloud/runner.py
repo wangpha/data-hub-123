@@ -1901,13 +1901,27 @@ def _group_by_user(
         if isinstance(_idx, int) and _idx > _prev_max:
             _prev_max = _idx
     _scale = None
+    _old_n = 0
     if _prev_max >= 0 and (_prev_max + 1) < n:
-        # 扩容：把 [0, _prev_max] 线性映射到 [0, n-1]
+        # 扩容：把 [0, _prev_max] 映射到 [0, n-1]
         _old_n = _prev_max + 1
         _scale = n / _old_n
-        if _old_n > 1 or n > 1:
-            # 单分片 → 多分片时，全部 idx=0，需要按用户哈希打散
-            pass
+
+    # ⚠ 2026-12-08 根因修复（342 期实测：改 8→14 片后 6 片空转）
+    #   原映射 `idx = int(idx * _scale)` 是纯乘法：
+    #     8→14（scale=1.75）时 idx 0..7 → {0,1,3,5,7,8,10,12}
+    #     → 新片 #2/#4/#6/#9/#11/#13 **永远分不到老作者**
+    #   实测 342 期负载 [16521,17217,788,18579,371,15116,372,11228,16651,378,16384,369,18041,378]
+    #   → 极差 50.35 倍，7 片几乎空转，整轮只汇总到 578 帖（源站本期 1200+）
+    #
+    #   修法：**扩容时按用户稳定哈希全域打散**（不做区间映射）。
+    #   为什么不保留「老片→相邻新片」：老片本身作者数就不均（实测 122 vs 64），
+    #   任何区间映射都会把这个不均衡放大到新片（实测极差仍有 3.9 倍）。
+    #   全域哈希的代价是缓存命中率下降（作者换了片，缓存池按片隔离），
+    #   但换来的是**负载均衡**——不均衡会导致某些片超时丢数据，那比命中率严重得多。
+    #   只有「片数不变」时才真正「永不搬动」，那时缓存命中率完全不受影响。
+    def _spread_index(uid: str, old_idx: int) -> int:
+        return _stable_hash_index(uid, n)
 
     # 1) 老用户先就位（**片数不变时永不搬动** —— 这是缓存能不能命中的关键）
     for uid, w in user_weights.items():
@@ -1915,11 +1929,11 @@ def _group_by_user(
         if isinstance(idx, int) and 0 <= idx < n:
             if _scale is not None:
                 # 扩容：单分片时 idx 全是 0，用「用户稳定哈希」打散到各片；
-                # 多分片扩容时按线性映射。
+                # 多分片扩容时按「老片区间 + 区间内稳定哈希」打散（见 _spread_index）。
                 if _prev_max == 0:
                     idx = _stable_hash_index(uid, n)
                 else:
-                    idx = min(n - 1, int(idx * _scale))
+                    idx = _spread_index(uid, idx)
             groups[idx].append(uid)
             loads[idx] += max(1, int(w))
             mapping[uid] = idx
