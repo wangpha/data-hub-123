@@ -1533,7 +1533,14 @@ def reconcile_images(
                 "declared": declared,
                 "actual": got,
                 "delta": delta,
-                "badStatus": bad_status[:5],
+                # ⚠ 2026-12-08：回复图/楼中楼图的坏状态必须并进 badStatus。
+                #   原因：下面「无 probe」分支用 `sum(len(r["badStatus"]))` **重算**
+                #   retryable_total（会覆盖逐帖累加值）。只把回复图计数加进
+                #   retryable_total 而不写进 badStatus，重算时会被抹掉 ——
+                #   实测注入 1 张 not_processed 回复图后 retryable 仍为 0。
+                "badStatus": (bad_status + _reply_bad_status)[:5],
+                # 未截断的真实坏图数（正文 + 回复 + 楼中楼），供 retryable 精确求和
+                "badStatusCount": len(bad_status) + len(_reply_bad_status),
                 "badUrls": [str(i.get("url") or "") for i in bad_imgs][:5],
                 "missingFiles": missing_files[:5],
                 "replyImages": len(_reply_all_imgs),
@@ -1617,7 +1624,14 @@ def reconcile_images(
         _rl_in_rows = sum(
             1 for r in rows for _u in (r.get("badUrls") or []) if _u in url_is_rate_limited
         )
-        retryable_total = max(0, sum(len(r["badStatus"]) for r in rows) - _rl_in_rows)
+        # ⚠ 2026-12-08：`badStatus` 在 rows 里被截断成 [:5]（明细展示需要），
+        #   拿它求和会让「单帖超过 5 张坏图」少算 —— 这是被 [:5] 掩盖的计数缺陷。
+        #   现在 rows 另带未截断的 `badStatusCount`，求和用它；
+        #   老产物/未设置时退回 len(badStatus)，保持向后兼容。
+        retryable_total = max(
+            0,
+            sum(int(r.get("badStatusCount", len(r["badStatus"]))) for r in rows) - _rl_in_rows,
+        )
         rate_limited_total = len(url_is_rate_limited)
 
     problems = [r for r in rows if r["delta"] != 0 or r["badStatus"] or r["missingFiles"]]
