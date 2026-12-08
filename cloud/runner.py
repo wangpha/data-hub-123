@@ -3842,10 +3842,23 @@ def do_shard(args) -> int:
         )
     else:
         ocr_desc = f"OCR {ocr_s}s（0 次新识别 = 全部命中缓存）"
-    log(
-        f"[diag] 本片总耗时 {run_seconds}s = {ocr_desc}"
-        f" + 下载 {dl_s}s + 其他 {round(run_seconds - ocr_s - dl_s, 1)}s"
-    )
+    # ⚠ 2026-12-08：下载与 OCR 是**并行重叠**的（forum.py 边下边识），
+    #   所以 `总 - OCR - 下载` 会算出**负数**（实测 18:00 档修复后出现 -115.5s）。
+    #   负数不是数据错误，但会让人误以为统计坏了。改成：
+    #     · 如实打出「并行重叠 X 秒」而不是负的「其他」；
+    #     · 「其他」按 max(0, ...) 记（真正无法归因的时间不会为负）。
+    _overlap = ocr_s + dl_s - run_seconds
+    if _overlap > 0:
+        log(
+            f"[diag] 本片总耗时 {run_seconds}s = {ocr_desc} + 下载 {dl_s}s"
+            f"（两者并行重叠 {_overlap:.1f}s，故相加大于总耗时；"
+            f"其他 {max(0.0, round(run_seconds - ocr_s - dl_s, 1))}s）"
+        )
+    else:
+        log(
+            f"[diag] 本片总耗时 {run_seconds}s = {ocr_desc}"
+            f" + 下载 {dl_s}s + 其他 {round(run_seconds - ocr_s - dl_s, 1)}s"
+        )
     bench = _ocr_micro_benchmark(out_root, limit=3) if not args.no_ocr else {"skipped": True}
     log(f"[diag] 微型基准（预热后 3 张）: {bench}")
 
@@ -3878,7 +3891,10 @@ def do_shard(args) -> int:
                 "ocrSecondsPerCall": round(ocr_s / ocr_n, 4) if ocr_n else 0,
                 "downloadSeconds": dl_s,
                 "downloadCalls": diag["download"]["calls"],
-                "otherSeconds": round(run_seconds - ocr_s - dl_s, 1),
+                # ⚠ 2026-12-08：下载与 OCR 并行重叠，`总 - OCR - 下载` 可能为负。
+                #   负值如实记进 overlapSeconds，otherSeconds 不给负数（避免误读）。
+                "otherSeconds": max(0.0, round(run_seconds - ocr_s - dl_s, 1)),
+                "overlapSeconds": round(max(0.0, ocr_s + dl_s - run_seconds), 1),
                 "benchmark": bench,
             },
         },
