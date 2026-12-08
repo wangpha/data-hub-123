@@ -11,3 +11,4 @@ work/
 *.log
 !docs/**/*.log
 
+.mimosa/

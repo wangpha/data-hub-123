@@ -181,7 +181,17 @@ env:
   PYTHONIOENCODING: "utf-8"
   # 每源分片数（唯一事实源）：plan 用它算「按累计图片数」的均衡分组，
   # shard job 的 matrix 用它取下标 —— 两处必须同源，否则分组与下标对不上。
-  SHARD_MAP: "dahkg:8,aocai:5,tuku:4"
+  #
+  # ⚠ 2026-12-08 根因修复（用户实测「341 期内容少三分之二」+ 要求整轮 ≤30 分钟）：
+  #   原配置 dahkg:8,aocai:5,tuku:4。实测 341 期 dahkg 计划 19170 图，
+  #   8 片 × 旧容量 900 图 = 7200 图，**62% 的图永远轮不到处理**。
+  #   现按实测吞吐（1.50 图/秒）+ 整轮 ≤30 分钟重算：
+  #     dahkg 19588 图 → 14 片（每片 1399 图，media 15.5 分）
+  #     aocai  6281 图 →  5 片（每片 1256 图，media 14.0 分）
+  #     tuku    430 图 →  1 片（media 4.8 分）
+  #   合计 20 片 = GitHub Free 单次并发上限，不超。
+  #   实测流水线：plan 4 + shard 16.3 + merge 5.1 + publish 3 ≈ 28.4 分。
+  SHARD_MAP: "dahkg:14,aocai:5,tuku:1"
   # 分片 job 的真实 timeout（秒）。budget.timeouts_from_env() 用它算每片容量，
   # **必须与下面 shard_* job 的 timeout-minutes 一致**（当前 58 分 → 58×60=3480）。
   # ⚠ 2026-11-28 修正：原注释写「40 分 → 2400」，是早期值，后来调到 58 分但注释没跟着改，
@@ -845,6 +855,7 @@ jobs:
           name: plans-${{ matrix.source }}-${{ github.run_id }}
           path: |
             repo/work/plan
+            repo/work/plan-cache
             repo/work/plan_${{ matrix.source }}.log
           if-no-files-found: error
 
@@ -858,9 +869,11 @@ jobs:
     # 差 5.3 倍），慢机会把单片拖到 25 分钟以上。这里封顶 18 分钟；
     # runner 内部还有 16 分钟「软超时」：到点把剩余帖子写 unfinished_*.json 后正常退出，
     # 剩余工作交给 merge 补抓（见 runner.py 的 watchdog）。
-    # 硬超时 25。分片容量由 runner 的 cloud/budget.py 按「本 job timeout × 0.6」算
-    # （= 15 分钟）。为什么不是 0.9：整轮 = 固定 + 最慢分片 + merge，
-    # 0.9 时 dahkg 实测 7+23.7+10 = 40.7 分撞 watchdog 40 分 → publish 被跳过。
+    # 硬超时 30。分片容量由 runner 的 cloud/budget.py 按「本 job timeout × USABLE_RATIO」算。
+    # ⚠ 2026-12-08：USABLE_RATIO 从 0.6 改为 1.0（原 0.6 是 merge 重跑 main() 时代的
+    #   临时止血，现在 merge 是 summary 只汇总 2 分钟，前提已不成立）。
+    #   实测 341 期分片 media 只用 342s/1500s 就跑完（因为任务被截断到 137 帖），
+    #   0.6 把容量压到 900 图/片 → 62% 的图轮不到处理。
     timeout-minutes: 30
     # ⚠ 2026-12-02：清理旧缓存条目需要 actions:write（否则 gh api DELETE 会 403）
     permissions:
@@ -911,6 +924,16 @@ jobs:
           mkdir -p work/plan
           cp -v work/plan-dl/plan/*.json work/plan/ 2>/dev/null || true
           find work/plan-dl -name 'plan_*.json' -exec cp -v {} work/plan/ \;
+          # ⚠ 2026-12-08：plan 阶段的 prefetch 缓存（详情+回复）一并归位，
+          #   分片 set_cache_dir 指过去后，详情/回复阶段几乎全部命中，
+          #   省掉重复抓取（341 期实测 plan prefetch 7.8 分钟 = 白烧）。
+          if [ -d work/plan-dl/plan-cache ]; then
+            mkdir -p work/plan-cache
+            cp -f work/plan-dl/plan-cache/*.json work/plan-cache/ 2>/dev/null || true
+            echo "prefetch 缓存已归位：$(ls work/plan-cache 2>/dev/null | wc -l) 个文件"
+          else
+            echo "无 prefetch 缓存（首次运行或非 dahkg 源）"
+          fi
           ls -la work/plan
       - name: 读取本片期号（供缓存分层用）
         id: period
@@ -1214,9 +1237,11 @@ jobs:
     # 差 5.3 倍），慢机会把单片拖到 25 分钟以上。这里封顶 18 分钟；
     # runner 内部还有 16 分钟「软超时」：到点把剩余帖子写 unfinished_*.json 后正常退出，
     # 剩余工作交给 merge 补抓（见 runner.py 的 watchdog）。
-    # 硬超时 25。分片容量由 runner 的 cloud/budget.py 按「本 job timeout × 0.6」算
-    # （= 15 分钟）。为什么不是 0.9：整轮 = 固定 + 最慢分片 + merge，
-    # 0.9 时 dahkg 实测 7+23.7+10 = 40.7 分撞 watchdog 40 分 → publish 被跳过。
+    # 硬超时 30。分片容量由 runner 的 cloud/budget.py 按「本 job timeout × USABLE_RATIO」算。
+    # ⚠ 2026-12-08：USABLE_RATIO 从 0.6 改为 1.0（原 0.6 是 merge 重跑 main() 时代的
+    #   临时止血，现在 merge 是 summary 只汇总 2 分钟，前提已不成立）。
+    #   实测 341 期分片 media 只用 342s/1500s 就跑完（因为任务被截断到 137 帖），
+    #   0.6 把容量压到 900 图/片 → 62% 的图轮不到处理。
     timeout-minutes: 30
     # ⚠ 2026-12-02：清理旧缓存条目需要 actions:write（否则 gh api DELETE 会 403）
     permissions:
@@ -1267,6 +1292,16 @@ jobs:
           mkdir -p work/plan
           cp -v work/plan-dl/plan/*.json work/plan/ 2>/dev/null || true
           find work/plan-dl -name 'plan_*.json' -exec cp -v {} work/plan/ \;
+          # ⚠ 2026-12-08：plan 阶段的 prefetch 缓存（详情+回复）一并归位，
+          #   分片 set_cache_dir 指过去后，详情/回复阶段几乎全部命中，
+          #   省掉重复抓取（341 期实测 plan prefetch 7.8 分钟 = 白烧）。
+          if [ -d work/plan-dl/plan-cache ]; then
+            mkdir -p work/plan-cache
+            cp -f work/plan-dl/plan-cache/*.json work/plan-cache/ 2>/dev/null || true
+            echo "prefetch 缓存已归位：$(ls work/plan-cache 2>/dev/null | wc -l) 个文件"
+          else
+            echo "无 prefetch 缓存（首次运行或非 dahkg 源）"
+          fi
           ls -la work/plan
       - name: 读取本片期号（供缓存分层用）
         id: period
@@ -1469,9 +1504,11 @@ jobs:
     # 差 5.3 倍），慢机会把单片拖到 25 分钟以上。这里封顶 18 分钟；
     # runner 内部还有 16 分钟「软超时」：到点把剩余帖子写 unfinished_*.json 后正常退出，
     # 剩余工作交给 merge 补抓（见 runner.py 的 watchdog）。
-    # 硬超时 25。分片容量由 runner 的 cloud/budget.py 按「本 job timeout × 0.6」算
-    # （= 15 分钟）。为什么不是 0.9：整轮 = 固定 + 最慢分片 + merge，
-    # 0.9 时 dahkg 实测 7+23.7+10 = 40.7 分撞 watchdog 40 分 → publish 被跳过。
+    # 硬超时 30。分片容量由 runner 的 cloud/budget.py 按「本 job timeout × USABLE_RATIO」算。
+    # ⚠ 2026-12-08：USABLE_RATIO 从 0.6 改为 1.0（原 0.6 是 merge 重跑 main() 时代的
+    #   临时止血，现在 merge 是 summary 只汇总 2 分钟，前提已不成立）。
+    #   实测 341 期分片 media 只用 342s/1500s 就跑完（因为任务被截断到 137 帖），
+    #   0.6 把容量压到 900 图/片 → 62% 的图轮不到处理。
     timeout-minutes: 30
     # ⚠ 2026-12-02：清理旧缓存条目需要 actions:write（否则 gh api DELETE 会 403）
     permissions:
@@ -1522,6 +1559,16 @@ jobs:
           mkdir -p work/plan
           cp -v work/plan-dl/plan/*.json work/plan/ 2>/dev/null || true
           find work/plan-dl -name 'plan_*.json' -exec cp -v {} work/plan/ \;
+          # ⚠ 2026-12-08：plan 阶段的 prefetch 缓存（详情+回复）一并归位，
+          #   分片 set_cache_dir 指过去后，详情/回复阶段几乎全部命中，
+          #   省掉重复抓取（341 期实测 plan prefetch 7.8 分钟 = 白烧）。
+          if [ -d work/plan-dl/plan-cache ]; then
+            mkdir -p work/plan-cache
+            cp -f work/plan-dl/plan-cache/*.json work/plan-cache/ 2>/dev/null || true
+            echo "prefetch 缓存已归位：$(ls work/plan-cache 2>/dev/null | wc -l) 个文件"
+          else
+            echo "无 prefetch 缓存（首次运行或非 dahkg 源）"
+          fi
           ls -la work/plan
       - name: 读取本片期号（供缓存分层用）
         id: period

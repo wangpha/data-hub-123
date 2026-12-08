@@ -898,13 +898,49 @@ def do_plan(args) -> int:
     #   修法：**单分片也要预抓**（预抓本来就抓完整详情+回复，是零额外请求），
     #   拿到真实权重后才能正确判断「是否需要扩容」。
     if union_ids and not getattr(args, "no_prefetch", False):
+        # ⚠ 2026-12-08 根因修复（时间预算：用户要求整轮 ≤30 分钟）
+        #   原来 plan 的 prefetch 抓了**全部帖的详情+回复**（341 期 1256 帖 / 7.8 分钟），
+        #   但从不调 `set_cache_dir` → 抓完就丢，分片马上又全量重抓一遍。
+        #   两处重复，白烧 7.8 分钟 + 分片前置 3.6 分钟。
+        #
+        #   现在：plan 把 prefetch 结果写进 `work/plan-cache/dahkg_threads.json`，
+        #   随 plan artifact 一起传给分片；分片 `set_cache_dir` 指过去即可复用。
+        #   缓存 key 是帖子 id + TTL 2h，同一轮内必然命中，不会拿到过期内容。
+        _plan_cache_dir = None
+        if source == "dahkg":
+            try:
+                from core import dahkg as _dk
+
+                _plan_cache_dir = work / "plan-cache"
+                _plan_cache_dir.mkdir(parents=True, exist_ok=True)
+                _dk.set_cache_dir(_plan_cache_dir)
+                log(f"[prefetch] 详情/回复缓存目录：{_plan_cache_dir}（随 plan artifact 传给分片复用）")
+            except Exception as _exc:  # noqa: BLE001 - 缓存只是省时，失败不影响正确性
+                log(f"[prefetch] ⚠ 启用缓存失败（不影响正确性，仅重复抓取）：{type(_exc).__name__}: {_exc}")
+                _plan_cache_dir = None
         try:
             prefetched = _prefetch_post_costs(
-                source, union_ids, log, workers=max(8, int(getattr(args, "workers", 0) or 4) * 4)
+                # ⚠ 2026-12-08（整轮 ≤30 分钟）：prefetch 并发从 16 提到 32。
+                #   341 期实测 1256 帖 / 16 并发 / 7.8 分钟（6.4 帖/秒）。
+                #   这份缓存现在会传给分片复用（见下方 set_cache_dir），
+                #   所以它不再是纯开销，但仍然是流水线上最长的一段固定等待 ——
+                #   提到 32 并发后约 4 分钟，且源站限流由 _api_post 内置重试兜底。
+                source, union_ids, log, workers=max(16, int(getattr(args, "workers", 0) or 4) * 8)
             )
         except Exception as exc:  # noqa: BLE001 - 预抓炸了不能拖垮 plan
             log(f"[prefetch] 异常，本轮退回原权重模型：{type(exc).__name__}: {exc}")
             prefetched = {}
+        finally:
+            # 落盘：分片拿到这份缓存后，详情/回复阶段几乎全部命中
+            if _plan_cache_dir is not None:
+                try:
+                    from core import dahkg as _dk2
+
+                    wrote = _dk2.flush_thread_cache()
+                    log(f"[prefetch] 缓存落盘：{'已写入' if wrote else '无需写入'} {_plan_cache_dir}")
+                    _dk2.set_cache_dir(None)
+                except Exception as _exc:  # noqa: BLE001
+                    log(f"[prefetch] ⚠ 缓存落盘失败（不影响正确性）：{type(_exc).__name__}: {_exc}")
         # ⚠ 2026-11-30 根因修复：把 prefetch 带出来的「失败原因」和「详情里的作者」
         #   取出来，别混进 postCost 统计（它们是 dict，不是帖子数据）。
         _pf_failed: dict = {}
@@ -3278,6 +3314,24 @@ def do_shard(args) -> int:
     period = int(plan.get("period") or 0)
     if not period:
         raise SystemExit("[错误] plan 里没有期号，无法分片")
+
+    # ⚠ 2026-12-08 根因修复（时间预算）：复用 plan 阶段的 prefetch 缓存。
+    #   plan 已经抓过全部帖的详情+回复（341 期 1256 帖 / 7.8 分钟），
+    #   缓存随 plan artifact 传到 work/plan-cache。这里指过去后，
+    #   分片的详情/回复阶段几乎全部命中，省掉重复抓取。
+    #   缓存带 TTL 2h 且按帖子 id 索引，同一轮内必然有效，不会拿到过期内容。
+    if source == "dahkg":
+        _pc = work / "plan-cache"
+        if _pc.is_dir() and any(_pc.glob("*.json")):
+            try:
+                from core import dahkg as _dk0
+
+                _dk0.set_cache_dir(_pc)
+                log(f"[shard] 复用 plan 的 prefetch 缓存：{_pc}（{len(list(_pc.glob('*.json')))} 个文件）")
+            except Exception as _exc:  # noqa: BLE001 - 缓存只是省时
+                log(f"[shard] ⚠ 启用 prefetch 缓存失败（仅重复抓取，不影响正确性）：{type(_exc).__name__}: {_exc}")
+        else:
+            log("[shard] 无 prefetch 缓存可用（plan 阶段未生成或非 dahkg 源）")
 
     sink: dict = {"total": 0, "picked": 0}
     # 优先按**用户**分组（方案 3）：一个作者的所有帖子恒在同一片，新帖自动跟随
