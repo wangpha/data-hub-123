@@ -4622,6 +4622,7 @@ def do_merge_summary(args) -> int:
     #     · n_nocache：有图片文件但 OCR 缓存里没有对应 rows → 这才是"OCR 缓存缺失"
     #   fullText 缺失率只用「有图片文件但没 OCR 结果」算，不再冤枉下载失败。
     n_not_downloaded = 0
+    n_cache_skipped = 0
     for p in merged:
         for im in _iter_images(p):
             lp = str((im or {}).get("localPath") or "")
@@ -4631,6 +4632,16 @@ def do_merge_summary(args) -> int:
                 ocr = {}
                 im["ocr"] = ocr
             if not key:
+                # ⚠ 2026-12-08 区分两种「没有本地文件」：
+                #   ① 命中 URL→sha 索引、**主动跳过下载**的图（`ocrSha` 有值）
+                #      → OCR 结果已在缓存里，是设计行为，不是缺失；
+                #   ② 真的没下载下来（`ocrSha` 空）→ 归防线2 判定。
+                #   实测（验证轮 48080858991）：索引命中 629 张 = merge 报「未下载」
+                #   629 张，而 `fullText 还原 397/397 缺失率 0.0%` —— 这些图有结果，
+                #   被误报成「未下载」还触发了 Watchdog 的 L11 数据问题告警。
+                if str((im or {}).get("ocrSha") or "").strip():
+                    n_cache_skipped += 1
+                    continue
                 # 图片没下载 → 谈不上 OCR，归防线2 统计，不计入 fullText 缺失率
                 n_not_downloaded += 1
                 continue
@@ -4690,7 +4701,8 @@ def do_merge_summary(args) -> int:
         f"[merge-summary] fullText 还原 {n_ft}/{_ft_total} 张"
         f"（其中按 rowCount 截断 {n_trunc} 张，无缓存 {n_nocache} 张，"
         f"缺失率 {_ft_miss_rate * 100:.1f}%；"
-        f"另有 {n_not_downloaded} 张图**未下载**，归防线2 判定，不计入本缺失率）"
+        f"另有 {n_cache_skipped} 张命中 OCR 缓存索引**主动跳过下载**（有识别结果，非缺失）；"
+        f"{n_not_downloaded} 张图未下载，归防线2 判定，不计入本缺失率）"
     )
     # 注意：此处 passed 尚未定义（防线段在更后面才 `passed = True`），
     # 所以这里只置一个标志，等防线段再合并进 passed。
