@@ -205,10 +205,28 @@ def test_harvests_completed_prefetch_batches(tmp_path, monkeypatch):
 
 
 def test_single_image_timeout_is_tight():
-    """单图超时要收紧，不能让源站不响应时白等 90+ 秒。
+    """单图超时必须容纳**实测冷图**的最坏耗时，不能按热缓存压缩。
 
-    实测：修改前 `attempts=3` × `(8,30)` = 92.7s（模拟源站不发数据）；
-    修改后 `attempts=1` × `(5,15)` = 15.3s。
+    ## 为什么这条断言在 2026-12-09 被推翻重写
+
+    2026-12-08 我断言 `timeout == (5, 15)`，依据是「源站正常时单张
+    0.2~1.25s」。**那个数据是热缓存的** —— 同一批 URL 反复拉，Cloudflare
+    边缘直接命中。实测对照（同一批 URL）：
+
+        并发1  中位 0.97s   ← 冷，回源
+        并发12 中位 0.07s   ← 热，边缘命中（快 14 倍）
+
+    CI 探针 run 48140261542 用**冷图**重测（14 runner 齐射 × 24 并发
+    = 336 连接，真实 `download_image`，CF MISS 65 / HIT 70）：
+
+        shard2 并发24  45.6s  吞吐 2.96 张/s  成功 125/135  中位 0.07s
+        **max 44.69s**   网络失败 0 张
+
+    冷图单张最坏 44.69s。`(5,15)` 的 15s 会把这类**正常**慢图判死，再送进
+    低并发重试队列 —— 验证轮 48126236180 分片 dahkg#0 的 102 张
+    「下载超过 60 秒仍未完成（服务端滴流）」正是这么来的。
+
+    所以：read timeout 必须 ≥ 实测冷图上界 × 1.5。
     """
     import inspect
 
@@ -221,9 +239,16 @@ def test_single_image_timeout_is_tight():
         f"内层 attempts 必须是 1（重试交给外层探针/多轮/镜像），实际 {attempts}。"
         f"原来 3 次与外层 3 轮叠加 = 单张 9 次请求。"
     )
-    assert timeout == (5, 15), (
-        f"timeout 必须是 (5,15)：源站正常时单张 0.2~1.25s，留 12 倍余量即可；"
-        f"实际 {timeout}（旧值 (8,30) 会让单张白等 92.7s）"
+    # 探针 run 48140261542 实测：336 并发、135 张冷图，单张最坏 44.69s
+    measured_cold_max = 44.69
+    assert float(timeout[1]) >= measured_cold_max * 1.5, (
+        f"单图 read timeout 必须 ≥ {measured_cold_max * 1.5:.1f}s"
+        f"（实测冷图最坏 {measured_cold_max}s，留 1.5 倍余量），实际 {timeout[1]}s。"
+        f"旧值 15s 会把正常冷图判死 → 送进低并发重试队列 → "
+        f"102 张「服务端滴流」就是这么来的。"
+    )
+    assert float(timeout[0]) <= 8.0, (
+        f"connect timeout 不需要放宽：TCP 握手实测 0.25s（8/8 成功），实际 {timeout[0]}s"
     )
 
 
