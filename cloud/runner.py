@@ -3938,9 +3938,15 @@ def _iter_images(post: dict):
     author_ids = {as_int(r.get("commentId")) for r in (post.get("replies") or [])}
     for c in (post.get("commentsAll") or []):
         cid = as_int(c.get("commentId"))
-        if not (cid and cid in author_ids):
-            for im in (c.get("images") or []):
-                yield im
+        if cid and cid in author_ids:
+            # ⚠ 2026-12-08：作者父评论整条（含楼中楼）已通过 `replies` 计过，
+            #   这里必须整条跳过，否则与 replies 侧重复 → imageCount 虚高。
+            #   实测：含 1 条作者父评论（1 图 + 2 楼中楼图）的帖，
+            #   旧口径数 9、实际唯一图 7（偏大 28%）。
+            #   现与 core 的 _image_count / media_image_count 逐字一致。
+            continue
+        for im in (c.get("images") or []):
+            yield im
         for s in (c.get("secondLevelComments") or []):
             for im in (s.get("images") or []):
                 yield im
