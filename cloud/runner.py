@@ -3313,6 +3313,15 @@ def do_shard(args) -> int:
     """
     from . import _guard
 
+    # ⚠ 2026-12-08 根因修复（用户实测「三个源都缺内容」）：
+    #   core/scraper.py::strip_ocr_full_text 会在报告归档后把 OCR 全文从 posts.json
+    #   删掉（本地 GUI 的历史设计，为控制体积）。实测 342 期同一条流水线三源不一致：
+    #     dahkg（走 core/dahkg.py，不调该函数）→ image.ocr.fullText 保留 6939 条
+    #     aocai / tuku（走 main()，finally 里调该函数）→ 只剩 503 / 279 条
+    #   云端是交付数据、不是本地预览，必须保留全文。
+    #   这里设开关，子进程（collect() 的 subprocess）会继承。
+    os.environ["QODE_KEEP_OCR_FULLTEXT"] = "1"
+
     work = _work_dir(args.work)
     out_root = Path(args.out or work / "out").resolve()
     source = args.source
