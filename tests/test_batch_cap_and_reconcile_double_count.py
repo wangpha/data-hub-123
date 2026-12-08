@@ -123,3 +123,42 @@ def test_defense2_does_not_double_count_retryable():
         "收集阶段已逐帖累加过（按记录数），probe 又按唯一 URL 加一遍，"
         "同一张图被计两次。实测 5 张漏图被报成 9 张。"
     )
+
+
+def test_drip_timeout_must_be_retryable():
+    """「服务端滴流」必须与 `abandoned: hard cap reached` 同档（可重试）。
+
+    两者语义完全等价 —— 都是「我方等超时没下完」，不是 404 也不是我方漏抓。
+    但白名单原来只有 "abandoned"，没有「滴流」/「仍未完成」。
+
+    实测 run 48152864705 分片 dahkg#9：帖 1564486 的 4 张回复图
+    全部 error「下载超过 60 秒仍未完成（服务端滴流）」，
+    分片日志里**没有探针、没有重试轮、没有镜像轮替** —— 一次都没重试。
+    而这 4 张本地实测 1.75~1.94s 就能下完（1.5~1.7MB），源站完全正常
+    → 防线2 判「能下到却没下 4」→ 整轮 exit 40。
+    """
+    assert scraper._transient_image_error("下载超过 60 秒仍未完成（服务端滴流）"), (
+        "「服务端滴流」必须可重试 —— 它与 `abandoned: hard cap reached` 语义等价，"
+        "都是「我方等超时」。判 False 会让正常图一次重试机会都没有直接判死。"
+    )
+    assert scraper._transient_image_error("abandoned: hard cap reached"), (
+        "`abandoned: hard cap reached` 必须可重试（2026-12-07 已修，不能回退）"
+    )
+    # 数字变了也要能识别（_IMAGE_DOWNLOAD_MAX 可调）
+    assert scraper._transient_image_error("下载超过 120 秒仍未完成（服务端滴流）"), (
+        "不能靠数字 60 匹配 —— _IMAGE_DOWNLOAD_MAX 可调，要匹配「滴流」/「仍未完成」"
+    )
+
+
+def test_genuine_failures_stay_non_retryable():
+    """真不该重试的必须保持不可重试（不能为了修漏而放宽判定）。"""
+    for err in (
+        "HTTP 404",
+        "HTTP 429（源站限流，已停止重试）",
+        "图片内容为空",
+        "图片不完整或不是可识别的图片",
+        "不是图片: text/html",
+    ):
+        assert not scraper._transient_image_error(err), (
+            f"{err!r} 不该重试：限流重试会加剧限流，404/坏图重试是白等。"
+        )
