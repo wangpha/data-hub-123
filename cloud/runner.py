@@ -2547,6 +2547,63 @@ def _install_diag_probes() -> dict:
     except Exception:  # noqa: BLE001 - 统计兜底失败不能影响分片运行
         pass
 
+    # ⚠ 2026-12-08 根因修复（diag 把下载耗时记成 0.0s）：
+    #   `download_images` 跑在 forum.py 的**下载线程**里，主线程 `_fut.result(timeout=)`
+    #   超时后不等它就往下走 → 打印 diag 时那次调用还没返回 →
+    #   探针的 `seconds` 仍是 0 → 实测 sh0.log 写「下载 0.0s」而真实 448.1s，
+    #   把 448s 全算进「其他」，掩盖了「慢的是下载不是 OCR」。
+    #   修法与上面的 ocr_post_images 同样：包裹所有持有 download_images 的模块，
+    #   读它返回的 `timing.download`，与探针结果**取较大值**。
+    #   ⚠ 同样必须遍历所有 `from .scraper import download_images` 的模块
+    #   （core/forum.py 就是这样绑定的，只改 scraper 属性对 dahkg 无效）。
+    try:
+        import importlib as _il2
+
+        def _make_timed_dl(fn):
+            def _timed_dl(*a, **kw):
+                t0 = time.perf_counter()
+                ret = fn(*a, **kw)
+                wall = time.perf_counter() - t0
+                sub = 0.0
+                try:
+                    sub = float((ret or {}).get("timing", {}).get("download") or 0.0)
+                except (TypeError, ValueError, AttributeError):
+                    sub = 0.0
+                if sub > stats["download"]["seconds"]:
+                    stats["download"]["seconds"] = sub
+                if stats["download"]["calls"] <= 0 and sub > 0:
+                    stats["download"]["calls"] = 1
+                    stats["download"]["callsEstimated"] = True
+                stats["download"]["wallSeconds"] = (
+                    stats["download"].get("wallSeconds", 0.0) + wall
+                )
+                return ret
+
+            _timed_dl._diag_wrapped = True  # type: ignore[attr-defined]
+            _timed_dl._diag_backfill = True  # type: ignore[attr-defined]
+            return _timed_dl
+
+        _DL_HOLDERS = (
+            "core.scraper", "core.forum", "core.dahkg",
+            "core.history", "core.backfill",
+        )
+        for _mn in _DL_HOLDERS:
+            try:
+                _m = _il2.import_module(_mn)
+            except Exception:  # noqa: BLE001 - 模块不存在就跳过
+                continue
+            _cur = getattr(_m, "download_images", None)
+            # ⚠ 判据必须是 `_diag_backfill` 而不是 `_diag_wrapped`：
+            #   上面的 `wrap()`（L2474）已经给 download_images 打过 `_diag_wrapped`，
+            #   用它判会全部跳过 → 回传通道完全不生效（OCR 侧没这问题是因为
+            #   ocr_post_images 不在 wrap 列表里）。
+            if _cur is None or getattr(_cur, "_diag_backfill", False):
+                continue
+            setattr(_m, "download_images", _make_timed_dl(_cur))
+            stats["patched"]["download"].append(f"{_mn}.download_images")
+    except Exception:  # noqa: BLE001 - 统计兜底失败不能影响分片运行
+        pass
+
     return stats
 
 
