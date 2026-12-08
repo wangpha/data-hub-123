@@ -1,39 +1,45 @@
 name: 源站并发探针
 
-# 只做一件事：在 **GitHub runner 上**实测图床的真实吞吐与并发悬崖。
+# 只做一件事：在 **GitHub runner 上**用**真实下载代码路径**实测图床吞吐与并发悬崖。
 #
-# 为什么必须实测（2026-12-09 用户要求「不要靠猜，要从根本解决」）：
-#   本地实测（Windows，1 个出口 IP）：
-#     并发 12 → 5.73 张/s   并发 40 → 3.06 张/s（全成功）
-#     并发 48 → 1.31 张/s（46 张 SSLError）   并发 84 → 全 SSLError
-#   CI 实测（验证轮 48126236180 分片 dahkg#0）：
-#     363 张图 → downloaded 153 / error 135（其中 102 张「服务端滴流」）
-#     吞吐 0.138 张/s，比本地慢 **41 倍**
+# ## 已证实的结论（不要再重复测）
+# 2026-12-09 probe_multi：14 runner 齐射 × 12 并发 = **168 条连接**，
+#   135 张冷图（CF MISS 65 / HIT 70）→ **135/135 成功，0 失败**，
+#   吞吐 1.68 张/s，中位 4.42s，max 38.66s。
+#   ⇒ 「源站被并发打爆」在 168 并发下**不成立**。
 #
-#   两个数字对不上，说明「源站慢」不足以解释 CI —— 必须分清是
-#     (A) GitHub runner 到该国内源站的网络路径本身慢（与并发无关）
-#     (B) 我们把源站打爆了（与并发有关，跨 runner 累加）
-#   这两者的修法完全相反，所以必须先测出来，不能猜。
+# ## 仍然未知、必须测的
+#   真实 CI 的并发不是 168 而是 **336**：
+#     `MEDIA_PREFETCH_UNITS=2`（每片 2 批同时在飞）× 12 并发/批 × 14 片 = 24×14
+#   且探针用的是 urllib，真实路径是 `scraper.download_image`
+#   （requests + 自定义 image session + 代理池 + `_IMAGE_DOWNLOAD_MAX` 滴流上限）。
+#   168 用 urllib 成功，**不能推出** 336 用 requests 也成功。
 #
-# 本 workflow 分两个 job：
-#   probe_single  : 单 runner 依次跑 1/4/8/12/16 并发 → 回答 (A) 与单 IP 悬崖
-#   probe_multi   : 14 个 runner **同时**跑固定并发 → 回答 (B) 跨 IP 累加是否打爆
+# ## 判读方式（关键）
+#   本 workflow 用**真实 `scraper.download_image`**，逐张记录：
+#     · 返回值 downloaded / exists / 抛异常
+#     · 真实耗时
+#     · 失败时 downloadError 的**原文**（区分 429 限流 / 滴流 / 握手 / 硬上限）
+#   这样才能把「源站不响应」拆成可归因的具体原因，而不是一句笼统的失败。
+#
+# 输入 urls_file：必须是**冷 URL**（未被拉过），否则 CF 边缘缓存会让结论失真
+#   （实测：同一批热图 并发1 中位 0.97s，并发12 中位 0.07s，快 14 倍）。
 
 on:
   workflow_dispatch:
     inputs:
       urls_file:
-        description: "URL 列表（仓库内相对路径）"
+        description: "URL 列表（仓库内相对路径，须为冷 URL）"
         required: false
         default: "tests/fixtures/probe_urls_cold.txt"
       multi_workers:
-        description: "probe_multi 每个 runner 的并发数"
+        description: "probe_multi 每个 runner 的并发数（真实 CI = 24）"
         required: false
-        default: "12"
+        default: "24"
 
 jobs:
   probe_single:
-    name: 单 runner 并发扫描
+    name: 单 runner 真实代码路径
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -49,62 +55,61 @@ jobs:
         working-directory: repo
         run: |
           python -m pip install --upgrade pip
-          python -m pip install requests
-      - name: 扫描并发 1/4/8/12/16
+          python -m pip install -r cloud/requirements.txt
+      - name: 扫描并发 4/8/12/24
         working-directory: repo
         env:
           URLS: ${{ github.event.inputs.urls_file }}
+          QODE_NO_GPU_LEASE: "1"
+          QODE_OCR_DML: "0"
         run: |
           python - <<'PY'
-          import concurrent.futures as cf, os, time, collections, urllib.request
-          path = os.environ.get("URLS") or "tests/fixtures/probe_urls.txt"
+          import collections, concurrent.futures as cf, os, sys, time
+          from pathlib import Path
+          sys.path.insert(0, "cloud")
+          sys.path.insert(0, ".")
+          from core import scraper
+
+          path = os.environ.get("URLS") or "tests/fixtures/probe_urls_cold.txt"
           urls = [l.strip() for l in open(path, encoding="utf-8") if l.strip()]
-          print(f"样本 {len(urls)} 张", flush=True)
-          H = {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                            "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
-              "Referer": "https://www.53040qq.com/",
-              "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-              # ⚠ 2026-12-09 实测教训：不加这个，第一轮会把源站打冷，
-              #   后面几轮全部命中 Cloudflare 边缘缓存（实测并发1 中位 0.97s，
-              #   并发12 中位 0.07s，快 14 倍）→ 结论完全失真。
-              "Cache-Control": "no-cache",
-              "Pragma": "no-cache",
-          }
+          print(f"[probe] 样本 {len(urls)} 张（真实 scraper.download_image 路径）", flush=True)
+          out = Path("work/probe_dl"); out.mkdir(parents=True, exist_ok=True)
 
           def one(u):
+              dest = out / u.rsplit("/", 1)[-1]
               t = time.time()
               try:
-                  r = urllib.request.urlopen(urllib.request.Request(u, headers=H), timeout=30)
-                  b = r.read()
-                  return ("ok", len(b), time.time() - t)
-              except urllib.error.HTTPError as e:
-                  return (f"http{e.code}", 0, time.time() - t)
+                  st = scraper.download_image(
+                      u, dest, 0.0, referer="https://www.53040qq.com/",
+                  )
+                  return ("ok:" + str(st), time.time() - t, "")
               except Exception as e:
-                  return (f"{type(e).__name__}", 0, time.time() - t)
+                  return ("E:" + type(e).__name__, time.time() - t, str(e)[:160])
 
-          # ⚠ 只有第一档是冷的；后面几档即使加了 no-cache 也可能命中边缘。
-          #   所以每一档都先打印 CF 缓存状态供判读。
-          for w in (1, 4, 8, 12, 16):
-              time.sleep(3)          # 让源站从上一档恢复
+          for w in (4, 8, 12, 24):
+              for f in out.glob("*"):
+                  f.unlink()
+              time.sleep(3)                       # 让源站从上一档恢复
               t = time.time()
               with cf.ThreadPoolExecutor(max_workers=w) as ex:
                   rs = list(ex.map(one, urls))
               el = time.time() - t
               c = collections.Counter(r[0] for r in rs)
-              cfs = collections.Counter(r[3] for r in rs)
-              ts = sorted(r[2] for r in rs)
-              tot = sum(r[1] for r in rs)
+              ts = sorted(r[1] for r in rs)
+              ok = sum(1 for r in rs if r[0].startswith("ok"))
               print(
                   f"[probe] 并发{w:<3d} {el:6.1f}s 吞吐 {len(urls)/el:5.2f} 张/s "
-                  f"单张 中位 {ts[len(ts)//2]:5.2f}s max {ts[-1]:6.2f}s "
-                  f"下载 {tot/1048576:.1f}MB {dict(c)} CF={dict(cfs)}",
+                  f"成功 {ok}/{len(urls)} 中位 {ts[len(ts)//2]:5.2f}s max {ts[-1]:6.2f}s {dict(c)}",
                   flush=True,
               )
+              for r in rs:
+                  if r[0].startswith("E:"):
+                      print(f"[probe]     失败样本 {r[0]} {r[1]:.1f}s :: {r[2]}", flush=True)
+                      break
           PY
 
   probe_multi:
-    name: 14 runner 同时打（并发 ${{ github.event.inputs.multi_workers }}）
+    name: 14 runner 齐射（每片并发 ${{ github.event.inputs.multi_workers }}）
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -124,43 +129,41 @@ jobs:
         working-directory: repo
         run: |
           python -m pip install --upgrade pip
-          python -m pip install requests
-      - name: 记录起点后齐射
+          python -m pip install -r cloud/requirements.txt
+      - name: 齐射（真实代码路径）
         working-directory: repo
         env:
           URLS: ${{ github.event.inputs.urls_file }}
           WORKERS: ${{ github.event.inputs.multi_workers }}
           SHARD: ${{ matrix.shard }}
+          QODE_NO_GPU_LEASE: "1"
+          QODE_OCR_DML: "0"
         run: |
-          # ⚠ 必须「齐射」：14 个 runner 各自装依赖耗时不同，
-          #   装完就跑等于错开打，测不出跨 IP 累加效应。
-          #   所以先等到同一个绝对时刻（UTC 整分 + 90 秒）再开火。
           python - <<'PY'
-          import concurrent.futures as cf, os, time, collections, urllib.request, datetime
-          path = os.environ.get("URLS") or "tests/fixtures/probe_urls.txt"
-          w = int(os.environ.get("WORKERS") or 12)
+          import collections, concurrent.futures as cf, datetime, os, sys, time
+          from pathlib import Path
+          sys.path.insert(0, "cloud")
+          sys.path.insert(0, ".")
+          from core import scraper
+
+          path = os.environ.get("URLS") or "tests/fixtures/probe_urls_cold.txt"
+          w = int(os.environ.get("WORKERS") or 24)
           shard = int(os.environ.get("SHARD") or 0)
           urls = [l.strip() for l in open(path, encoding="utf-8") if l.strip()]
-          H = {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                            "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
-              "Referer": "https://www.53040qq.com/",
-              "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-          }
+          out = Path("work/probe_dl"); out.mkdir(parents=True, exist_ok=True)
 
           def one(u):
+              dest = out / u.rsplit("/", 1)[-1]
               t = time.time()
               try:
-                  r = urllib.request.urlopen(urllib.request.Request(u, headers=H), timeout=30)
-                  b = r.read()
-                  cf = r.headers.get("cf-cache-status") or r.headers.get("CF-Cache-Status") or "?"
-                  return ("ok", len(b), time.time() - t, cf)
-              except urllib.error.HTTPError as e:
-                  return (f"http{e.code}", 0, time.time() - t, "?")
+                  st = scraper.download_image(
+                      u, dest, 0.0, referer="https://www.53040qq.com/",
+                  )
+                  return ("ok:" + str(st), time.time() - t, "")
               except Exception as e:
-                  return (f"{type(e).__name__}", 0, time.time() - t, "?")
+                  return ("E:" + type(e).__name__, time.time() - t, str(e)[:160])
 
-          # 齐射：等到下一个「整分 + 30 秒」（⚠ second 必须 0..59，原写 90 直接报错）
+          # 齐射：等到下一个「整分 + 30 秒」（⚠ second 必须 0..59）
           now = datetime.datetime.now(datetime.timezone.utc)
           fire = (now + datetime.timedelta(minutes=1)).replace(second=30, microsecond=0)
           wait = (fire - now).total_seconds()
@@ -173,11 +176,15 @@ jobs:
               rs = list(ex.map(one, urls))
           el = time.time() - t
           c = collections.Counter(r[0] for r in rs)
-          cfs = collections.Counter(r[3] for r in rs)
-          ts = sorted(r[2] for r in rs)
+          ts = sorted(r[1] for r in rs)
+          ok = sum(1 for r in rs if r[0].startswith("ok"))
           print(
               f"[probe] shard{shard:<2d} 并发{w} {el:6.1f}s 吞吐 {len(urls)/el:5.2f} 张/s "
-              f"中位 {ts[len(ts)//2]:5.2f}s max {ts[-1]:6.2f}s {dict(c)} CF={dict(cfs)}",
+              f"成功 {ok}/{len(urls)} 中位 {ts[len(ts)//2]:5.2f}s max {ts[-1]:6.2f}s {dict(c)}",
               flush=True,
           )
+          # 失败必须按**原文**聚合，否则「源站不响应」永远是一笔糊涂账
+          errs = collections.Counter(r[2][:120] for r in rs if r[0].startswith("E:"))
+          for msg, n in errs.most_common(5):
+              print(f"[probe] shard{shard:<2d}   失败 {n} 张 :: {msg}", flush=True)
           PY
