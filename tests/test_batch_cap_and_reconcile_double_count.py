@@ -162,3 +162,37 @@ def test_genuine_failures_stay_non_retryable():
         assert not scraper._transient_image_error(err), (
             f"{err!r} 不该重试：限流重试会加剧限流，404/坏图重试是白等。"
         )
+
+
+def test_every_ci_download_call_passes_cache_dir():
+    """CI 走的每个 `download_images` 调用都必须传 cache_dir / target_period。
+
+    `download_images` 里的索引命中判定是 `if cache_dir is not None` ——
+    不传就整段跳过，URL→sha 索引存在也用不上，每轮全部重新下载 + 重新识别。
+
+    实测（run 48157285104 三源并发）：
+        tuku 合并日志「另有 **0** 张命中 OCR 缓存索引主动跳过下载」
+        dahkg 1722 张 / aocai 1327 张
+        而 tuku 的 url-index.json **有 3203 条**（merge 日志实读）
+
+    根因：`MODULE_OF["tuku"] = "core.scraper"`，走 `scraper.process_media`，
+    它原来调 `download_images` 不传这两个参数；`forum.process_media`（dahkg/aocai）
+    一直传了，所以只有 tuku 漏。
+
+    ⚠ 只管 CI 五档链路：`core/backfill.py` 与 `core/history.py` 的调用不在
+    五档路径上（CI 只用 `backfill.fallback_date`），不改。
+    """
+    import re
+
+    src = Path(scraper.__file__).read_text(encoding="utf-8")
+    calls = re.findall(r"download_images\((.{0,400}?)\)\n", src, re.S)
+    assert calls, "没找到 download_images 调用，测试失效"
+    missing = [c.strip().replace("\n", " ")[:80] for c in calls if "cache_dir" not in c]
+    assert not missing, (
+        f"这些 download_images 调用没传 cache_dir → URL→sha 索引整段被跳过：\n"
+        + "\n".join(f"  {m}" for m in missing)
+    )
+    for c in calls:
+        assert "target_period" in c, (
+            "必须同时传 target_period —— 索引判据 ocr_cache_ready 要按期号复算"
+        )
