@@ -37,6 +37,10 @@ DICT_MERGES = {
 }
 LIST_MERGES = {"list.json": ("rows", "articleId")}
 
+#: URL→sha256 索引（core/ocr.py 写入 `<cache>/ocr/url-index.json`）。
+#: ⚠ 它是**同名单文件**，不能走 `ocr/*` 的「存在就跳过」逻辑，必须取并集。
+URL_INDEX_NAME = "url-index.json"
+
 
 def _load(path: Path):
     try:
@@ -134,6 +138,50 @@ def merge_caches(target_root: Path, source_roots: list[Path], log=print) -> dict
                     groups.setdefault(key, []).append(path)
 
     stat_lines = []
+    # ⚠ 2026-12-08 根因修复（实测 69 张图被重复识别）：
+    #   `url-index.json` 在 `ocr/` 目录里，而本函数对 `ocr/*` 一律
+    #   「`if not dst.exists()` 就复制」→ **同名文件只有第一份进得来**，
+    #   其余 13 个分片的 URL→sha 映射全部丢失。
+    #   实测后果：第二轮有 69 张「第一轮已识别」的图重新下载 + 重新 OCR
+    #   （结果与第一轮逐字相同，纯性能损失），因为它们的 URL 只存在于
+    #   被覆盖掉的那几份索引里。
+    #   索引是 URL→sha 的映射，与分片无关，必须按 URL 取**并集**。
+    _index_groups: dict[Path, list[Path]] = {}
+    for root in source_roots:
+        root = Path(root)
+        if not root.is_dir():
+            continue
+        for cache_dir in [p for p in root.rglob(".cache") if p.is_dir()]:
+            rel_parent = cache_dir.parent.relative_to(root)
+            idx = cache_dir / "ocr" / URL_INDEX_NAME
+            if idx.is_file():
+                _index_groups.setdefault(
+                    target_root / rel_parent / ".cache" / "ocr", []
+                ).append(idx)
+    for dst_dir, srcs in sorted(_index_groups.items(), key=lambda kv: str(kv[0])):
+        merged: dict[str, str] = {}
+        for src in srcs:
+            try:
+                data = json.loads(src.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            urls = data.get("urls") if isinstance(data, dict) else None
+            if not isinstance(urls, dict):
+                continue
+            for url, sha in urls.items():
+                if url and sha:
+                    merged[str(url)] = str(sha)
+        if not merged:
+            continue
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        (dst_dir / URL_INDEX_NAME).write_text(
+            json.dumps({"urls": merged}, ensure_ascii=False), encoding="utf-8"
+        )
+        stat_lines.append(
+            f"{dst_dir}/{URL_INDEX_NAME}: 合并 {len(merged)} 条 URL→sha"
+            f"（来自 {len(srcs)} 份分片）"
+        )
+
     for (parent, name), srcs in sorted(groups.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
         target = Path(parent) / Path(name).name if False else Path(parent) / name
         if Path(name).name in DICT_MERGES:

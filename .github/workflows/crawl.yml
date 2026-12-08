@@ -1031,6 +1031,37 @@ jobs:
           done
           echo "铺回 $n 个 .cache（meta 期号=$PERIOD / OCR $(ls work/ocr-cache/ocr 2>/dev/null | wc -l) 个文件）"
           echo "预建目录：work/out/$SUB/澳门_2026_${P3}期/.cache/ocr ($(ls work/out/$SUB/澳门_2026_${P3}期/.cache/ocr 2>/dev/null | wc -l) 个)"
+      # ⚠ 2026-12-08 根因修复（实测 69 张已识别的图被重新识别）：
+      #   URL→sha 索引原先只存在**本片**的 OCR 缓存里（`ocr-pool-<源>-sh<片>`）。
+      #   但 plan 的「按用户分组」**跨轮不稳定**（实测分片作者数从 9 变 23、11 变 20），
+      #   同一批帖子换片后拿不到索引 → 重新下载 + 重新 OCR。
+      #   实测：第二轮 1026 张图里有 69 张是第一轮已识别的（结果逐字相同，纯性能损失）。
+      #   修法：merge 阶段把所有分片的索引按 URL 取并集（cloud/merge_caches.py），
+      #   存成**不按片隔离**的缓存层；分片在这里恢复它并并入本片池，
+      #   于是任何分片都能跳过「别的分片识别过的图」的下载。
+      - name: 恢复跨片共享的 URL→sha 索引（不按片隔离）
+        id: shared_index
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: repo/work/shared-url-index
+          key: url-index-dahkg-v1-${{ github.run_id }}
+          restore-keys: |
+            url-index-dahkg-v1-
+      - name: 把跨片索引并入本片缓存池
+        working-directory: repo
+        run: |
+          set +e
+          SHARED="work/shared-url-index/url-index.json"
+          if [ ! -f "$SHARED" ]; then
+            echo "无跨片索引（本轮可能是首档）→ 只用本片索引"
+            exit 0
+          fi
+          for d in $(find work/out -type d -path '*/.cache/ocr' 2>/dev/null); do
+            [ -d "$d" ] || continue
+            python3 -m cloud._merge_url_index "$d" "$SHARED"
+          done
+          echo "跨片索引已并入"
       - name: 分片预热（只处理本片：详情+回复+图片+OCR）
         id: shard
         working-directory: repo
@@ -1440,6 +1471,34 @@ jobs:
             cp -f "$d"/ocr/*.json work/ocr-cache/ocr/ 2>/dev/null || true
           done
           echo "meta($PERIOD): $(ls work/meta-cache/$PERIOD 2>/dev/null | wc -l) 个；ocr: $(ls work/ocr-cache/ocr 2>/dev/null | wc -l) 个"
+      # ⚠ 2026-12-08 根因修复（实测 69 张已识别的图被重新识别）：
+      #   URL→sha 索引原先只存在**本片**的 OCR 缓存里。plan 的「按用户分组」
+      #   **跨轮不稳定**（实测分片作者数从 9 变 23），同一批帖子换片后拿不到索引
+      #   → 重新下载 + 重新 OCR。修法：恢复 merge 汇总的**跨片**索引并入本片池。
+      - name: 恢复跨片共享的 URL→sha 索引（不按片隔离）
+        id: shared_index
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: repo/work/shared-url-index
+          key: url-index-aocai-v1-${{ github.run_id }}
+          restore-keys: |
+            url-index-aocai-v1-
+      - name: 把跨片索引并入本片缓存池
+        working-directory: repo
+        run: |
+          set +e
+          SHARED="work/shared-url-index/url-index.json"
+          if [ ! -f "$SHARED" ]; then
+            echo "无跨片索引（本轮可能是首档）→ 只用本片索引"
+            exit 0
+          fi
+          for d in $(find work/out -type d -path '*/.cache/ocr' 2>/dev/null); do
+            [ -d "$d" ] || continue
+            python3 -m cloud._merge_url_index "$d" "$SHARED"
+          done
+          echo "跨片索引已并入"
+
       - name: 缓存体积检查（超 500MB 才瘦身）
         if: always()
         working-directory: repo
@@ -1726,6 +1785,34 @@ jobs:
             cp -f "$d"/ocr/*.json work/ocr-cache/ocr/ 2>/dev/null || true
           done
           echo "meta($PERIOD): $(ls work/meta-cache/$PERIOD 2>/dev/null | wc -l) 个；ocr: $(ls work/ocr-cache/ocr 2>/dev/null | wc -l) 个"
+      # ⚠ 2026-12-08 根因修复（实测 69 张已识别的图被重新识别）：
+      #   URL→sha 索引原先只存在**本片**的 OCR 缓存里。plan 的「按用户分组」
+      #   **跨轮不稳定**（实测分片作者数从 9 变 23），同一批帖子换片后拿不到索引
+      #   → 重新下载 + 重新 OCR。修法：恢复 merge 汇总的**跨片**索引并入本片池。
+      - name: 恢复跨片共享的 URL→sha 索引（不按片隔离）
+        id: shared_index
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: repo/work/shared-url-index
+          key: url-index-tuku-v1-${{ github.run_id }}
+          restore-keys: |
+            url-index-tuku-v1-
+      - name: 把跨片索引并入本片缓存池
+        working-directory: repo
+        run: |
+          set +e
+          SHARED="work/shared-url-index/url-index.json"
+          if [ ! -f "$SHARED" ]; then
+            echo "无跨片索引（本轮可能是首档）→ 只用本片索引"
+            exit 0
+          fi
+          for d in $(find work/out -type d -path '*/.cache/ocr' 2>/dev/null); do
+            [ -d "$d" ] || continue
+            python3 -m cloud._merge_url_index "$d" "$SHARED"
+          done
+          echo "跨片索引已并入"
+
       - name: 缓存体积检查（超 500MB 才瘦身）
         if: always()
         working-directory: repo
@@ -1890,6 +1977,31 @@ jobs:
         run: |
           set -o pipefail
           python cloud/merge_caches.py --target work/out --sources work/cache-in/* 2>&1 | tee work/merge_caches.log
+      # ⚠ 2026-12-08：把 merge 汇总出的**全量** URL→sha 索引存成不按片隔离的缓存层，
+      #   下一档任何分片都能恢复它 → 跳过「别的分片识别过的图」的下载。
+      #   （plan 的按用户分组跨轮不稳定，同一帖子会换片；索引与分片无关，必须共享。）
+      - name: 保存跨片共享的 URL→sha 索引
+        if: always()
+        continue-on-error: true
+        working-directory: repo
+        run: |
+          set +e
+          mkdir -p work/shared-url-index
+          SRC_IDX=$(find work/out -type f -path '*/.cache/ocr/url-index.json' 2>/dev/null | head -1)
+          if [ -z "$SRC_IDX" ]; then
+            echo "本轮无 url-index.json（可能全片未跑）→ 不保存"
+          else
+            cp -f "$SRC_IDX" work/shared-url-index/url-index.json
+            n=$(python3 -c "import json;print(len((json.load(open('work/shared-url-index/url-index.json')) or {}).get('urls') or {}))" 2>/dev/null || echo "?")
+            echo "跨片索引已保存：$SRC_IDX → $n 条 URL→sha"
+          fi
+      - name: 写回跨片索引缓存
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: repo/work/shared-url-index
+          key: url-index-dahkg-v1-${{ github.run_id }}
       - name: 清理昨日图片（R2）
         working-directory: repo
         run: |
@@ -2107,6 +2219,31 @@ jobs:
         run: |
           set -o pipefail
           python cloud/merge_caches.py --target work/out --sources work/cache-in/* 2>&1 | tee work/merge_caches.log
+      # ⚠ 2026-12-08：把 merge 汇总出的**全量** URL→sha 索引存成不按片隔离的缓存层，
+      #   下一档任何分片都能恢复它 → 跳过「别的分片识别过的图」的下载。
+      - name: 保存跨片共享的 URL→sha 索引
+        if: always()
+        continue-on-error: true
+        working-directory: repo
+        run: |
+          set +e
+          mkdir -p work/shared-url-index
+          SRC_IDX=$(find work/out -type f -path '*/.cache/ocr/url-index.json' 2>/dev/null | head -1)
+          if [ -z "$SRC_IDX" ]; then
+            echo "本轮无 url-index.json（可能全片未跑）→ 不保存"
+          else
+            cp -f "$SRC_IDX" work/shared-url-index/url-index.json
+            n=$(python3 -c "import json;print(len((json.load(open('work/shared-url-index/url-index.json')) or {}).get('urls') or {}))" 2>/dev/null || echo "?")
+            echo "跨片索引已保存：$SRC_IDX → $n 条 URL→sha"
+          fi
+      - name: 写回跨片索引缓存
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: repo/work/shared-url-index
+          key: url-index-aocai-v1-${{ github.run_id }}
+
       - name: 清理昨日图片（R2）
         working-directory: repo
         run: |
@@ -2304,6 +2441,31 @@ jobs:
         run: |
           set -o pipefail
           python cloud/merge_caches.py --target work/out --sources work/cache-in/* 2>&1 | tee work/merge_caches.log
+      # ⚠ 2026-12-08：把 merge 汇总出的**全量** URL→sha 索引存成不按片隔离的缓存层，
+      #   下一档任何分片都能恢复它 → 跳过「别的分片识别过的图」的下载。
+      - name: 保存跨片共享的 URL→sha 索引
+        if: always()
+        continue-on-error: true
+        working-directory: repo
+        run: |
+          set +e
+          mkdir -p work/shared-url-index
+          SRC_IDX=$(find work/out -type f -path '*/.cache/ocr/url-index.json' 2>/dev/null | head -1)
+          if [ -z "$SRC_IDX" ]; then
+            echo "本轮无 url-index.json（可能全片未跑）→ 不保存"
+          else
+            cp -f "$SRC_IDX" work/shared-url-index/url-index.json
+            n=$(python3 -c "import json;print(len((json.load(open('work/shared-url-index/url-index.json')) or {}).get('urls') or {}))" 2>/dev/null || echo "?")
+            echo "跨片索引已保存：$SRC_IDX → $n 条 URL→sha"
+          fi
+      - name: 写回跨片索引缓存
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: repo/work/shared-url-index
+          key: url-index-tuku-v1-${{ github.run_id }}
+
       - name: 清理昨日图片（R2）
         working-directory: repo
         run: |
