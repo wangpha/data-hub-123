@@ -1410,6 +1410,57 @@ def reconcile_images(
                 lp = img.get("localPath")
                 if lp and not (Path(require_files) / str(lp)).exists():
                     missing_files.append(str(lp))
+        # ⚠ 2026-12-08 根因修复（用户实测「回复区/楼中楼内容一个都不能少」）：
+        #   上面整段只对 `body_imgs = post["images"]`（**正文图**）做下载状态核对，
+        #   回复图和楼中楼图从来没进过防线2 —— 它们的 downloadStatus 再坏也不影响判定。
+        #   实测 342 期 dahkg：正文图 1475 张、回复图 4057 张，
+        #   防线2 日志只写「声明 1475 / 实际 1475」，4057 张回复图完全在对账之外。
+        #   这不是数据丢失（本轮实测 5532 张全部 downloaded），而是**防线盲区**：
+        #   一旦回复图真的没下下来，防线2 也发现不了，用户看到的就是"回复区图消失"。
+        #
+        #   修法：把回复图 + 楼中楼图按**同一套判据**纳入统计（不放宽任何阈值）。
+        #   `replyImagesTotal` 原本只报数量，现在同时累加坏状态计数，
+        #   并写进 rows 供逐帖明细；坏图照样进 bad_urls 走 probe 求证。
+        _reply_bad_total = 0
+        _reply_bad_status: list[str] = []
+        _reply_all_imgs: list[dict] = []
+        for _r in post.get("replies") or []:
+            _reply_all_imgs.extend(_r.get("images") or [])
+            for _s in _r.get("secondLevelComments") or []:
+                _reply_all_imgs.extend(_s.get("images") or [])
+        for _c in post.get("commentsAll") or []:
+            # 作者父评论的图已通过 replies 计过，避免重复统计
+            _cid = int(_c.get("commentId") or 0)
+            if not (_cid and _cid in {int(_r.get("commentId") or 0) for _r in (post.get("replies") or [])}):
+                _reply_all_imgs.extend(_c.get("images") or [])
+            for _s in _c.get("secondLevelComments") or []:
+                _reply_all_imgs.extend(_s.get("images") or [])
+        for _img in _reply_all_imgs:
+            _st = str(_img.get("downloadStatus") or "").strip().lower()
+            if _st in _OK_STATUS:
+                continue
+            if _st == "corrupt":
+                # 与正文图同档：源站给的坏图，物理不可救，只记清单
+                unrecoverable_total += 1
+                continue
+            _reply_bad_total += 1
+            _reply_bad_status.append(_st or "<empty>")
+            _u = str(_img.get("url") or "")
+            if _u:
+                bad_urls.append(_u)
+                _derr2 = str(_img.get("downloadError") or _img.get("error") or "")
+                if _derr2:
+                    shard_errors[_u] = _derr2
+                    if ("源站限流" in _derr2) or ("ratelimited" in _derr2.lower()) or ("rate_limited" in _derr2.lower()):
+                        rate_limited_total += 1
+                        url_is_rate_limited.add(_u)
+        retryable_total += _reply_bad_total
+        if _reply_bad_total:
+            # 逐帖留证，便于定位是哪一帖的回复图没下
+            say(
+                f"[防线2] 帖 {aid} 回复图/楼中楼图下载状态异常 {_reply_bad_total} 张"
+                f"（状态样本 {_reply_bad_status[:5]}）"
+            )
         # 源站行里没有图片数字段（如澳彩）→ 无法逐帖比声明，只统计不判定
         if declared == 0:
             no_declared += 1
@@ -1485,7 +1536,8 @@ def reconcile_images(
                 "badStatus": bad_status[:5],
                 "badUrls": [str(i.get("url") or "") for i in bad_imgs][:5],
                 "missingFiles": missing_files[:5],
-                "replyImages": sum(len(r.get("images") or []) for r in (post.get("replies") or [])),
+                "replyImages": len(_reply_all_imgs),
+                "replyBadStatus": _reply_bad_status[:5],
             }
         )
 

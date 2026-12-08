@@ -146,12 +146,23 @@ def test_shortfall_when_both_capacities_exceeded():
 
 
 def test_shard_uses_job_timeout_not_soft_budget():
-    """容量必须用 job timeout × 0.9（1350s），不是旧的软预算 1080s。"""
+    """容量必须用 job timeout × 可用比，不是旧的软预算 1080s。
+
+    ⚠ 2026-12-08 修正：本测试原来断言 `1500 × 0.6 = 900`。
+    但 `df9e838` 已把 `USABLE_RATIO` 从 0.6 改成 1.0 —— 根因是
+    「分片容量只给 6 折 → 62% 的图从未进入下载/OCR 队列」
+    （341 期实测：计划 3535 图 → 容量只给 1080 → 只挑 137 帖，
+     17 帖含 653 图被丢给 merge 造空壳）。
+    分片实测只用了 23% 预算就跑完，6 折是纯粹的自我设限。
+
+    现在容量 = 预算 × 实测吞吐（ratio=1.0），即 1500 × 1.0 / 1.0 = 1500。
+    断言改为锁定当前真实设计，并继续排除两个历史错误值。
+    """
     d = decide_transfer(10**6, 1.0)          # 必然转移
-    # 1500 × 0.6 = 900（2026-11-19 C 方案）；不是旧的软预算 1080，也不是 0.9 的 1350
-    assert d["shard_capacity"] == 900
+    # 1500 × 1.0 = 1500（df9e838 起）；不是旧的软预算 1080，也不是 0.6 折的 900
+    assert d["shard_capacity"] == 1500
     assert d["shard_capacity"] != 1080
-    assert d["shard_capacity"] != 1350
+    assert d["shard_capacity"] != 900
 
 
 # ============================================================
