@@ -25,7 +25,7 @@ on:
       urls_file:
         description: "URL 列表（仓库内相对路径）"
         required: false
-        default: "tests/fixtures/probe_urls.txt"
+        default: "tests/fixtures/probe_urls_cold.txt"
       multi_workers:
         description: "probe_multi 每个 runner 的并发数"
         required: false
@@ -65,6 +65,11 @@ jobs:
                             "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
               "Referer": "https://www.53040qq.com/",
               "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+              # ⚠ 2026-12-09 实测教训：不加这个，第一轮会把源站打冷，
+              #   后面几轮全部命中 Cloudflare 边缘缓存（实测并发1 中位 0.97s，
+              #   并发12 中位 0.07s，快 14 倍）→ 结论完全失真。
+              "Cache-Control": "no-cache",
+              "Pragma": "no-cache",
           }
 
           def one(u):
@@ -78,6 +83,8 @@ jobs:
               except Exception as e:
                   return (f"{type(e).__name__}", 0, time.time() - t)
 
+          # ⚠ 只有第一档是冷的；后面几档即使加了 no-cache 也可能命中边缘。
+          #   所以每一档都先打印 CF 缓存状态供判读。
           for w in (1, 4, 8, 12, 16):
               time.sleep(3)          # 让源站从上一档恢复
               t = time.time()
@@ -85,12 +92,13 @@ jobs:
                   rs = list(ex.map(one, urls))
               el = time.time() - t
               c = collections.Counter(r[0] for r in rs)
+              cfs = collections.Counter(r[3] for r in rs)
               ts = sorted(r[2] for r in rs)
               tot = sum(r[1] for r in rs)
               print(
                   f"[probe] 并发{w:<3d} {el:6.1f}s 吞吐 {len(urls)/el:5.2f} 张/s "
                   f"单张 中位 {ts[len(ts)//2]:5.2f}s max {ts[-1]:6.2f}s "
-                  f"下载 {tot/1048576:.1f}MB {dict(c)}",
+                  f"下载 {tot/1048576:.1f}MB {dict(c)} CF={dict(cfs)}",
                   flush=True,
               )
           PY
@@ -145,15 +153,16 @@ jobs:
               try:
                   r = urllib.request.urlopen(urllib.request.Request(u, headers=H), timeout=30)
                   b = r.read()
-                  return ("ok", len(b), time.time() - t)
+                  cf = r.headers.get("cf-cache-status") or r.headers.get("CF-Cache-Status") or "?"
+                  return ("ok", len(b), time.time() - t, cf)
               except urllib.error.HTTPError as e:
-                  return (f"http{e.code}", 0, time.time() - t)
+                  return (f"http{e.code}", 0, time.time() - t, "?")
               except Exception as e:
-                  return (f"{type(e).__name__}", 0, time.time() - t)
+                  return (f"{type(e).__name__}", 0, time.time() - t, "?")
 
-          # 齐射：等到下一个「整分 + 90 秒」
+          # 齐射：等到下一个「整分 + 30 秒」（⚠ second 必须 0..59，原写 90 直接报错）
           now = datetime.datetime.now(datetime.timezone.utc)
-          fire = (now + datetime.timedelta(minutes=1)).replace(second=90, microsecond=0)
+          fire = (now + datetime.timedelta(minutes=1)).replace(second=30, microsecond=0)
           wait = (fire - now).total_seconds()
           print(f"[probe] shard{shard} 等 {wait:.0f}s 到 {fire.isoformat()} 齐射", flush=True)
           if wait > 0:
@@ -164,10 +173,11 @@ jobs:
               rs = list(ex.map(one, urls))
           el = time.time() - t
           c = collections.Counter(r[0] for r in rs)
+          cfs = collections.Counter(r[3] for r in rs)
           ts = sorted(r[2] for r in rs)
           print(
               f"[probe] shard{shard:<2d} 并发{w} {el:6.1f}s 吞吐 {len(urls)/el:5.2f} 张/s "
-              f"中位 {ts[len(ts)//2]:5.2f}s max {ts[-1]:6.2f}s {dict(c)}",
+              f"中位 {ts[len(ts)//2]:5.2f}s max {ts[-1]:6.2f}s {dict(c)} CF={dict(cfs)}",
               flush=True,
           )
           PY
