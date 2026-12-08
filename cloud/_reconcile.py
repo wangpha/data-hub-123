@@ -1605,6 +1605,21 @@ def reconcile_images(
         #   收集阶段已对每张限流图 +1，这里只做「按 URL 去重」的归一化，
         #   不依赖 probe 结果（probe 可能被 mock/部分覆盖）。
         rate_limited_total = len(url_is_rate_limited)
+        # ⚠ 2026-12-09 根因修复（重复计数）：
+        #   上面收集阶段已逐帖累加过 `retryable_total += _reply_bad_total`
+        #   （按**记录数**）。这里 probe 循环又按**唯一 URL** 加一遍 → 同一张图
+        #   被计两次。
+        #
+        #   实测（run 48146356012 三源并发）：
+        #     真实漏图 **5 张**（唯一 URL 5 个）
+        #     逐帖累加 5（帖 1564580×1 / 1564406×2 / 1564462×1 / 1564486×1）
+        #     probe 求证 5 张，其中 4 张判 recoverable
+        #     → retryable_total = 5 + 4 = **9**
+        #     日志：「声明 1110 / 实际 1110 / 能下到却没下 9」← 比真实多 4
+        #
+        #   probe 结果是**权威**（已向源站逐张求证、按 URL 去重），
+        #   所以这里必须从 0 重算，不能继承收集阶段的逐帖累加值。
+        retryable_total = 0
         for info in probe.values():
             kind = info.get("kind")
             if kind == "rate_limited":

@@ -1,0 +1,125 @@
+"""锁住「批次硬上限不得误杀冷图」与「防线2 不得重复计数」。
+
+## 背景：同一类错误第三次出现（2026-12-09）
+
+本轮排查中，**三次**把热缓存数据当成真实耗时：
+
+| 位置 | 错误依据 | 实测冷图 |
+|---|---|---|
+| `download_image` timeout | 「单张 0.2~1.25s」→ 15s | max **44.69s** |
+| 批次硬上限公式 | 「单图最坏 20s」→ `n*20/w*1.5` | 每张给 30s < 44.69s |
+| `_IMAGE_DOWNLOAD_MAX` | 「正常 1~3 秒，60 秒足够」 | 三源并发抢带宽时被撞 |
+
+同一批 URL 反复拉会命中 Cloudflare 边缘缓存，实测对照：
+    并发1  中位 0.97s（冷，回源）
+    并发12 中位 0.07s（热，边缘命中）→ 快 14 倍
+
+## 实测证据
+
+### ① 批次硬上限误杀（run 48146356012 三源并发）
+
+从 CI 日志反推公式实际给每张的预算（`20 × 1.5 = 30`）：
+
+    shard3   21张 12并发 硬上限  52s → 每张 29.7s
+    shard3  116张 12并发 硬上限 290s → 每张 30.0s
+    shard9   18张 12并发 硬上限  45s → 每张 30.0s
+    shard12  63张 12并发 硬上限 158s → 每张 30.1s
+
+而实测冷图单张最坏 **44.69s**（探针 run 48140261542，336 并发）。
+30s < 44.69s → 正常慢图被硬上限判死。
+
+实证：5 张 1.1~2.4MB 的**正常大图**（本地实测 1.6~2.3s 就能下完）
+被 `abandoned: hard cap reached` 判死 → 防线2 报「能下到却没下」→ exit 40。
+
+### ② 防线2 重复计数（同一个 run）
+
+    真实漏图 **5 张**（唯一 URL 5 个）
+    逐帖累加 `retryable_total += _reply_bad_total` → 5（按记录数）
+    probe 循环 `retryable_total += 1` → 又加 4（按唯一 URL）
+    → 9
+
+日志写「能下到却没下 9」，比真实多 4。
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+_REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_REPO))
+
+
+def _find_workspace_src() -> Path:
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "core" / "scraper.py").is_file():
+            return parent
+    return Path(__file__).resolve().parents[1]
+
+
+_WORKSPACE_SRC = _find_workspace_src()
+if (_WORKSPACE_SRC / "core" / "scraper.py").exists():
+    sys.path.append(str(_WORKSPACE_SRC))
+else:
+    pytest.skip("找不到 core/scraper.py 源码", allow_module_level=True)
+
+from core import scraper  # noqa: E402
+
+#: 探针 run 48140261542 实测：336 并发、135 张冷图，单张最坏耗时。
+MEASURED_COLD_IMAGE_MAX_SECONDS = 44.69
+
+
+def test_batch_hard_cap_fits_measured_cold_images():
+    """批次硬上限给每张的预算必须 ≥ 实测冷图最坏耗时。
+
+    公式 `n * X / workers * 1.5` 里 X=20 → 每张实际只有 30s，
+    小于实测 44.69s → 正常慢图被 `abandoned: hard cap reached` 误杀。
+    """
+    src = Path(scraper.__file__).read_text(encoding="utf-8")
+    # 三处公式（主下载 / 重试轮 / 镜像轮）都必须用 45
+    assert "* 20.0 / max(1, workers) * 1.5" not in src, (
+        "批次硬上限公式不得用 `* 20.0` —— 每张只给 30s，"
+        f"小于实测冷图最坏 {MEASURED_COLD_IMAGE_MAX_SECONDS}s。"
+        "run 48146356012 实测：5 张正常大图被 abandoned 判死 → 防线2 不通过。"
+    )
+    for token in (
+        "len(_to_download) * 45.0 / max(1, workers) * 1.5",
+        "len(_remaining) * 45.0 / max(1, retry_workers) * 1.5",
+        "len(_mirror_jobs) * 45.0 / max(1, workers) * 1.5",
+    ):
+        assert token in src, (
+            f"缺少 `{token}` —— 主下载/重试/镜像三处公式都必须按实测冷图"
+            f"上界 {MEASURED_COLD_IMAGE_MAX_SECONDS}s 给预算，不能只改一处。"
+        )
+
+
+def test_batch_cap_per_image_budget_is_enough():
+    """按公式算出的每张预算必须 ≥ 实测冷图上界。"""
+    src = Path(scraper.__file__).read_text(encoding="utf-8")
+    import re
+
+    for m in re.finditer(r"len\(\w+\) \* (\d+(?:\.\d+)?) / max\(1, \w+\) \* (\d+(?:\.\d+)?)", src):
+        per_image = float(m.group(1)) * float(m.group(2))
+        assert per_image >= MEASURED_COLD_IMAGE_MAX_SECONDS, (
+            f"公式给每张 {per_image}s < 实测冷图最坏 {MEASURED_COLD_IMAGE_MAX_SECONDS}s"
+        )
+
+
+def test_defense2_does_not_double_count_retryable():
+    """防线2 有 probe 时 retryable_total 必须从 0 重算。
+
+    实测 run 48146356012：真实漏图 5 张，逐帖累加 5 + probe 又加 4 = 9。
+    """
+    path = _REPO / "cloud" / "_reconcile.py"
+    if not path.is_file():
+        pytest.skip("找不到 cloud/_reconcile.py")
+    src = path.read_text(encoding="utf-8")
+
+    # probe 循环前必须有清零
+    idx_reset = src.find("retryable_total = 0\n        for info in probe.values():")
+    assert idx_reset != -1, (
+        "probe 循环前必须 `retryable_total = 0` —— "
+        "收集阶段已逐帖累加过（按记录数），probe 又按唯一 URL 加一遍，"
+        "同一张图被计两次。实测 5 张漏图被报成 9 张。"
+    )
