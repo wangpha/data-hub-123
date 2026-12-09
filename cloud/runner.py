@@ -2524,6 +2524,31 @@ def _install_diag_probes() -> dict:
                 stats["ocr"]["wallSeconds"] = (
                     stats["ocr"].get("wallSeconds", 0.0) + wall
                 )
+                # ⚠ 2026-12-09 根因修复（假统计）：
+                #   `ocr_post_images` 一直返回**真实**的 `cache_hit` / `cache_miss`
+                #   （core/scraper.py L6081-6083），但这里只读了 `timing.ocr`，
+                #   真实命中数被丢掉 → 分片 json 的 `ocrHitRate` 只能填**假设值 0.35**。
+                #
+                #   实测（12:00 档 run 48225085626 分片 dahkg#7）：
+                #     json: ocrCacheHit 10132（全局缓存池条数，不是本片命中）
+                #          ocrCacheMiss 0（恒为 0）
+                #          ocrHitRate 0.35（假设值）
+                #     实际: 本片 1058 张图，索引命中 173 张（16%），新识别 429 张
+                #     日志: 「[OCR] 完成 262 张：新识别 156，缓存命中 106」
+                #
+                #   后果是**假数据自循环**：merge 读 35% → 写回 hitrate_<源>.json
+                #   → 下一轮 plan/shard 读它当「实测命中率」→ 永远是 35%。
+                #   实测两轮 merge 都报「命中率中位 35%（35%-35%，14 片）」
+                #   —— 14 片全同值，说明是常量不是实测。
+                #
+                #   修法：把真实命中数累加进 stats，供分片 json 如实上报。
+                try:
+                    _hit = int((ret or {}).get("cache_hit") or 0)
+                    _miss = int((ret or {}).get("cache_miss") or 0)
+                except (TypeError, ValueError, AttributeError):
+                    _hit = _miss = 0
+                stats["ocr"]["cacheHit"] = stats["ocr"].get("cacheHit", 0) + _hit
+                stats["ocr"]["cacheMiss"] = stats["ocr"].get("cacheMiss", 0) + _miss
                 return ret
 
             _timed_opi._diag_wrapped = True  # type: ignore[attr-defined]
@@ -3330,15 +3355,19 @@ def _summarize_shards(work: Path, source: str, log) -> dict:
         #   分母 `plannedImages` 是**本片计划图数**。两者不同量纲，相除不是命中率。
         #   真正的命中率看「各片中位 xx%」（来自 ocrHitRate）。
         #   这里改成如实描述，避免误读成数据异常。
+        # ⚠ 2026-12-09：`ocrCacheHit` 已改为**本片真实命中数**（不再是全局池条数），
+        #   `ocrCacheMiss` 是真实新识别数。两者相加 = 本片实际识别的图数，
+        #   与 `plannedImages`（计划图数）同量纲，可以直接比。
+        #   真实命中率 = ocrHitRateMedian（来自各片实测）。
         log(
             f"[分片汇总] {source}：本片计划 {stats['plannedImages']} 图 / "
-            f"缓存池 {stats['ocrCacheHit']} 条（各片中位命中 "
-            f"{stats['ocrHitRateMedian'] * 100:.0f}%）；"
+            f"缓存命中 {stats['ocrCacheHit']} 张 + 新识别 {stats['ocrCacheMiss']} 张"
+            f"（各片中位命中 {stats['ocrHitRateMedian'] * 100:.0f}%）；"
             f"有效秒/次中位 {sorted(stats['ocrEffectiveSecs'])[len(stats['ocrEffectiveSecs']) // 2]:.3f}"
             if stats["ocrEffectiveSecs"] else
             f"[分片汇总] {source}：本片计划 {stats['plannedImages']} 图 / "
-            f"缓存池 {stats['ocrCacheHit']} 条（各片中位命中 "
-            f"{stats['ocrHitRateMedian'] * 100:.0f}%）"
+            f"缓存命中 {stats['ocrCacheHit']} 张 + 新识别 {stats['ocrCacheMiss']} 张"
+            f"（各片中位命中 {stats['ocrHitRateMedian'] * 100:.0f}%）"
         )
 
     if stats["total"]:
@@ -3873,10 +3902,39 @@ def do_shard(args) -> int:
             "pickedItems": sink.get("picked", 0),
             "exitCode": code,
             "ts": _beijing_now_iso(),
-            # A'' 命中率上报（供 merge 写进 run_meta，校准 HIT_RATE_HISTORY）
-            "ocrCacheHit": budget_est.get("cached", 0),
-            "ocrCacheMiss": max(0, budget_est.get("total_images", 0) - budget_est.get("cached", 0)),
-            "ocrHitRate": round(budget_est.get("hit_rate", 0.0), 4),
+            # ⚠ 2026-12-09 根因修复（假统计 → 如实上报）：
+            #   原来这三项填的是**预算估算值**，不是实测：
+            #     ocrCacheHit  = budget_est["cached"]      ← 全局缓存池条数（实测 10132）
+            #     ocrCacheMiss = total_images - cached     ← 恒为 0（池比图多）
+            #     ocrHitRate   = budget_est["hit_rate"]    ← 假设值 0.35
+            #   而 `ocr_post_images` 一直返回真实的 cache_hit/cache_miss，
+            #   只是没人读 → 真实命中率被丢弃。
+            #
+            #   实测（12:00 档 run 48225085626 分片 dahkg#7）：
+            #     json 报 10132 / 0 / 0.35
+            #     实际本片 1058 张图，索引命中 173（16%），新识别 429
+            #     日志铁证：「[OCR] 完成 262 张：新识别 156，缓存命中 106」
+            #
+            #   后果：merge 读 35% 写回 hitrate_<源>.json → 下一轮当「实测」读
+            #   → 永远 35%（两轮 merge 都报「中位 35%（35%-35%，14 片）」）。
+            #   预算按 35% 估 → 实际 16% → 分片容量被高估。
+            "ocrCacheHit": int(diag["ocr"].get("cacheHit") or 0),
+            "ocrCacheMiss": int(diag["ocr"].get("cacheMiss") or 0),
+            # 真实命中率；本片一张图都没识别过时为 0（不能拿假设值冒充实测）
+            "ocrHitRate": (
+                round(
+                    int(diag["ocr"].get("cacheHit") or 0)
+                    / max(1, int(diag["ocr"].get("cacheHit") or 0)
+                          + int(diag["ocr"].get("cacheMiss") or 0)),
+                    4,
+                )
+                if (int(diag["ocr"].get("cacheHit") or 0)
+                    + int(diag["ocr"].get("cacheMiss") or 0)) > 0
+                else 0.0
+            ),
+            # 保留估算值供对照，但明确标注是估算不是实测
+            "ocrHitRateEstimated": round(budget_est.get("hit_rate", 0.0), 4),
+            "ocrPoolSize": budget_est.get("cached", 0),
             "ocrEffectiveSec": round(budget_est.get("effective", 0.0), 4),
             "ocrMissCostSec": round(budget_est.get("miss_cost", 0.0), 4),
             "ocrE2eSec": round(budget_est.get("e2e_history", 0.0), 4),

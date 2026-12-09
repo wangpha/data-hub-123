@@ -196,3 +196,60 @@ def test_every_ci_download_call_passes_cache_dir():
         assert "target_period" in c, (
             "必须同时传 target_period —— 索引判据 ocr_cache_ready 要按期号复算"
         )
+
+
+def test_ocr_hit_rate_is_measured_not_assumed():
+    """分片上报的 OCR 命中率必须是**实测**，不能是预算假设值。
+
+    ## 假统计的证据（12:00 档 run 48225085626 分片 dahkg#7）
+
+    json 报的：
+        ocrCacheHit   10132   ← 全局缓存池条数，不是本片命中
+        ocrCacheMiss  0       ← 恒为 0（池比图多，max(0, ...) 兜成 0）
+        ocrHitRate    0.35    ← budget_est["hit_rate"]，假设值
+
+    实际（同一分片的 OCR 日志）：
+        「[OCR] 完成 262 张：新识别 156，缓存命中 106」
+        本片 1058 张图，索引命中 173（16%），新识别 429
+
+    `ocr_post_images` **一直返回**真实的 `cache_hit` / `cache_miss`
+    （core/scraper.py L6081-6083），但 runner 的 `_timed_opi` 包装只读了
+    `timing.ocr`，真实命中数被丢弃。
+
+    ## 后果：假数据自循环
+
+    merge 读 35% → 写回 `hitrate_<源>.json` → 下一轮 plan/shard 读它当
+    「实测命中率」→ 永远 35%。实测两轮 merge 都报：
+        「命中率中位 35%（35%-35%，14 片）」
+    14 片全同值 = 常量，不是实测。
+
+    预算按 35% 估、实际 16% → 分片容量被高估。
+    """
+    path = _REPO / "cloud" / "runner.py"
+    if not path.is_file():
+        pytest.skip("找不到 cloud/runner.py")
+    src = path.read_text(encoding="utf-8")
+
+    # 1) 包装函数必须读真实命中数
+    assert 'stats["ocr"]["cacheHit"]' in src, (
+        "runner 的 _timed_opi 必须累加 ocr_post_images 返回的真实 cache_hit —— "
+        "只读 timing.ocr 会把真实命中率丢掉。"
+    )
+    assert 'stats["ocr"]["cacheMiss"]' in src, (
+        "同样必须累加真实 cache_miss"
+    )
+
+    # 2) 分片 json 不得再把估算值当实测上报
+    assert '"ocrHitRate": round(budget_est.get("hit_rate", 0.0), 4)' not in src, (
+        "ocrHitRate 不得填 budget_est 的假设值 —— 那是估算不是实测。"
+        "实测 12:00 档真实命中率 16%，上报 35%。"
+    )
+    assert '"ocrCacheHit": budget_est.get("cached", 0)' not in src, (
+        "ocrCacheHit 不得填全局缓存池条数 —— 那是池大小不是本片命中数。"
+        "实测上报 10132，本片实际命中 173。"
+    )
+
+    # 3) 估算值可以保留，但必须明确标注
+    assert "ocrHitRateEstimated" in src, (
+        "估算值若要保留必须改名标注，不能与实测字段同名混淆"
+    )
