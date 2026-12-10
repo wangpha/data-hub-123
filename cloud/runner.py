@@ -1073,11 +1073,43 @@ def do_plan(args) -> int:
             _est_hit = 0.0
             if _pool_size > 0 and _total_imgs_all > 0:
                 _est_hit = min(0.95, _pool_size / float(_total_imgs_all))
+            # ⚠ 2026-12-10 根因修复（容量误判导致 15:00/18:00 两档失败）：
+            #   `_pool_size` 靠 `_find_ocr_cache_dir` 数本机缓存池，但 **prepare job
+            #   只恢复 state，不恢复 OCR 缓存**（实测日志恒写「缓存池 0 条」），
+            #   所以 `_est_hit` 恒为 0 → 每张图按 100% 新识别算成本。
+            #
+            #   实测后果（run 48248244577，15:00 档）：
+            #     [plan] 权重按缓存命中率打折：缓存池 0 条 / 全量 7284 图 → 估算命中率 0%
+            #     [plan] 片数够用：全片预估 460.5 分钟 ÷ 14 片 = 每片 32.9 分钟（预算 22.5 分钟）
+            #   每片 32.9 > 预算 22.5，plan 明知装不下却报「片数够用」（因为片数被
+            #   SHARD_MAP cap 到 14，加不上去）→ 分片截断：
+            #     「1 批因时间预算不足未处理，已把 582 张图标为 not_processed」
+            #     859 张图状态 `<empty>`、430 张无缓存、fullText 还原 6240/6670
+            #   18:00 档两个分片直接 SIGTERM。
+            #
+            #   而同一份数据在 20:40 档（run 48303982217）跑完了：
+            #     1306 帖 / 16842 图 / 分片最慢 11.4 分 / 整轮 36.1 分 success
+            #   差别只在缓存命中率 —— 20:40 是第五档，缓存已积累。
+            #
+            #   修法：池子数不到时，退回**上一轮 merge 落盘的实测命中率**
+            #   （hitrate_<源>.json，2026-12-09 已修成真实值），
+            #   而不是直接当 0%。实测命中率才是可信依据。
+            _hit_source = "缓存池"
+            if _est_hit <= 0.0:
+                try:
+                    _hr = _guard.load_json(
+                        _resolve_state_dir(args, work) / f"hitrate_{source}.json", {}
+                    )
+                    if isinstance(_hr, dict) and _hr.get("hitRate") is not None:
+                        _est_hit = max(0.0, min(0.95, float(_hr["hitRate"])))
+                        _hit_source = "上轮实测命中率"
+                except Exception:  # noqa: BLE001 - 读不到就保持 0（保守，不高估容量）
+                    pass
             _HIT_COST = 0.05          # 命中缓存的单图成本（实测 ~0.05s）
             _MISS_COST = 1.0          # 未命中的单图成本
             log(
                 f"[plan] 权重按缓存命中率打折：缓存池 {_pool_size} 条 / 全量 {_total_imgs_all} 图"
-                f" → 估算命中率 {_est_hit * 100:.0f}%"
+                f" → 估算命中率 {_est_hit * 100:.0f}%（来源：{_hit_source}）"
                 f"（每图 OCR 成本 {_est_hit * _HIT_COST + (1 - _est_hit) * _MISS_COST:.3f} 秒，"
                 f"而非原来的 1.0 秒）"
             )
@@ -1300,11 +1332,38 @@ def do_plan(args) -> int:
                     )
                     shard_n = _need
                 else:
-                    log(
-                        f"[plan] 片数够用：全片预估 {_total_secs / 60:.1f} 分钟"
-                        f" ÷ {shard_n} 片 = 每片 {_total_secs / shard_n / 60:.1f} 分钟"
-                        f"（预算 {_per_shard_s / 60:.1f} 分钟）"
-                    )
+                    _per_now = _total_secs / max(1, shard_n) / 60.0
+                    _budget_min = _per_shard_s / 60.0
+                    if _per_now > _budget_min:
+                        # ⚠ 2026-12-10 根因修复（plan 谎报「够用」）：
+                        #   走到这个分支说明 `_need <= shard_n` —— 但那是因为
+                        #   `_need` 被 `_cap = min(_cap, _matrix_shard_cap)` 压住了
+                        #   （SHARD_MAP 给本源 14 片就到顶），**不是因为够用**。
+                        #
+                        #   实测（run 48248244577，15:00 档）原文：
+                        #     [plan] 片数够用：全片预估 460.5 分钟 ÷ 14 片
+                        #            = 每片 32.9 分钟（预算 22.5 分钟）
+                        #   32.9 > 22.5 却写「够用」→ 分片按 22.5 分钟预算跑，
+                        #   装不下 32.9 分钟的活 → 截断：
+                        #     「1 批因时间预算不足未处理，已把 582 张图标为 not_processed」
+                        #     859 张图状态 `<empty>`、430 张无缓存、fullText 还原 6240/6670
+                        #   18:00 档两个分片直接 SIGTERM。
+                        #
+                        #   「够用」这个结论必须如实 —— 装不下就明说，
+                        #   否则下游会按「装得下」的前提去做预算分配。
+                        log(
+                            f"[plan] ❌ 片数不足：全片预估 {_total_secs / 60:.1f} 分钟"
+                            f" ÷ {shard_n} 片 = 每片 {_per_now:.1f} 分钟"
+                            f" **超过** 预算 {_budget_min:.1f} 分钟"
+                            f"（需要 {_need} 片，但被 SHARD_MAP 上限 {shard_n} 片卡住）"
+                            f" → 分片必然截断，本档会有图未被处理"
+                        )
+                    else:
+                        log(
+                            f"[plan] 片数够用：全片预估 {_total_secs / 60:.1f} 分钟"
+                            f" ÷ {shard_n} 片 = 每片 {_per_now:.1f} 分钟"
+                            f"（预算 {_budget_min:.1f} 分钟）"
+                        )
             except Exception as _exc:  # noqa: BLE001 - 重算失败不能拖垮 plan
                 log(f"[plan] ⚠ 片数重算失败（沿用 {shard_n}）：{type(_exc).__name__}: {_exc}")
 
