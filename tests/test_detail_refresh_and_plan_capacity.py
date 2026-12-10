@@ -83,41 +83,74 @@ def _mk(cached_n: int, list_n: int):
     return item, cached
 
 
-def test_appended_images_must_trigger_refresh():
-    """源站给旧帖追加图片（缓存 1 张 → 列表 4 张）必须重抓。
+def test_append_images_detected_via_update_time():
+    """源站给旧帖追加图片必须重抓 —— 判据是 `updateTime` 变化。
 
-    实测帖 43148115：源站 12-09 20:07 给 12-08 21:42 的旧帖追加了 3 张图，
-    正文长度/指纹都没变，只有图片数量变了 → 原判据漏掉 → 永久缺 3 张。
+    ## 为什么不是「图片数量」判据（2026-12-11 实测更正）
+
+    2026-12-10 我加过「缓存图片数 != 列表行 pictureList 数 → 重抓」。
+    **实测三源列表行都没有 `pictureList`**：
+
+        dahkg 列表行：browsePoint/content/createTime/headImg/img/imgTotal/...
+                      → 有 imgTotal，无 pictureList
+        tuku  列表行：articleId/clickCount/.../headPic/title/updateTime/...
+                      → 只有 headPic（用户头像），无 pictureList
+
+    `pictureList` 只存在于**详情接口**，而 `detail_needs_refresh` 的 `item`
+    是列表行 → 那个判据恒不触发，是死代码（已删）。
+
+    ## 真正的判据
+
+    源站改帖（含追加图片）会改 `updateTime`，本函数开头第一判据就是它：
+
+        if as_int(cached.get("updateTime")) != as_int(item.get("updateTime")):
+            return True
+
+    实测 19:50 档 tuku 帖 43157645：
+        产物 updateTime 1796823824003（采集时的版本）
+        源站 updateTime 1796904448722（20:07 追加 3 张图之后）
+        两者不等 → 判重抓 ✅
     """
-    item, cached = _mk(1, 4)
+    desc = "x" * 509
+    cached = {
+        "images": [{"url": "a"}],
+        "updateTime": 1796823824003,
+        "listTitle": "t",
+        "listDescLen": len(desc),
+        "listDescHash": scraper._desc_hash(desc),
+        "text": "正文",
+    }
+    item = {
+        "title": "t",
+        "description": desc,
+        # 源站追加图片后 updateTime 变了
+        "updateTime": 1796904448722,
+    }
     assert scraper.detail_needs_refresh(item, cached), (
-        "缓存 1 张、源站 4 张必须重抓 —— 源站给旧帖追加了图片。"
-        "原判据只判「从无到有」，漏掉数量变化 → 永久缺 3 张（实测帖 43148115）。"
+        "源站追加图片后 updateTime 变化 → 必须重抓。"
+        "实测 19:50 档帖 43157645：产物 1796823824003 vs 源站 1796904448722。"
     )
 
 
-@pytest.mark.parametrize(
-    "cached_n,list_n,expect",
-    [
-        (1, 4, True),    # 追加图片 → 重抓
-        (4, 3, True),    # 删除图片 → 重抓
-        (0, 4, True),    # 从无到有 → 重抓
-        (4, 4, False),   # 数量不变 → 不重抓（关键：否则每轮全量重抓详情）
-        (0, 0, False),   # 两边都没有 → 不重抓
-        (4, 0, False),   # 列表行无 pictureList → 不能当 0 用，不重抓
-    ],
-)
-def test_refresh_matrix(cached_n, list_n, expect):
-    """图片数量变化的完整判据矩阵。
+def test_no_picturelist_dead_code():
+    """`detail_needs_refresh` 不得再有「列表行 pictureList 数量」判据。
 
-    ⚠ (4,4) 必须 False —— 否则每轮都重抓全部详情，把缓存变成无用。
-    ⚠ (4,0) 必须 False —— 有些源列表行没有 pictureList 字段，
-      不能把「字段缺失」当成「源站删光了图」。
+    实测三源列表行都没有 pictureList（dahkg 有 imgTotal，tuku 只有 headPic），
+    该判据恒不触发 —— 留着就是死代码。
+
+    ⚠ 只查**代码行**，不查注释（注释里要解释为什么删，含同名字符串）。
     """
-    item, cached = _mk(cached_n, list_n)
-    got = scraper.detail_needs_refresh(item, cached)
-    assert got == expect, (
-        f"缓存 {cached_n} 张 / 列表 {list_n} 张 → 期望 refresh={expect}，实际 {got}"
+    import re
+
+    src = Path(scraper.__file__).read_text(encoding="utf-8")
+    # 去掉注释后再找
+    code = "\n".join(
+        line.split("#")[0] for line in src.splitlines()
+    )
+    assert "_list_img_n" not in code, (
+        "不得有 `_list_img_n`（列表行 pictureList 数量）判据 —— "
+        "实测三源列表行都没有该字段，判据恒不触发，是死代码。"
+        "源站改帖靠 updateTime 判据覆盖（实测帖 43157645 已验证）。"
     )
 
 

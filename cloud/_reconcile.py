@@ -236,6 +236,13 @@ def independent_scan_dahkg(
                         "replyPoint": int(row.get("replyPoint") or 0),
                         "nicePoint": int(row.get("nicePoint") or 0),
                         "isCurrPeriods": row.get("isCurrPeriods"),
+                        # ⚠ 2026-12-11：记录扫描时刻的 updateTime，
+                        # 供防线2 判定「源站是否在采集之后改过这个帖」。
+                        # 实测 19:50 档 tuku 帖 43157645：
+                        #   产物 updateTime 1796823824003（采集时版本）
+                        #   源站 updateTime 1796904448722（12-10 20:07 追加 3 张图）
+                        # 两者不等 → declared 反映的是改后状态，不能判我们漏图。
+                        "updateTime": row.get("updateTime"),
                     }
             if hit:
                 ever_hit = True
@@ -589,6 +596,12 @@ def independent_scan_tuku(
                         "senderId": _sender_of(raw, "tuku"),
                         "commentCount": int(raw.get("commentCount") or 0),
                         "thumbUpCount": int(raw.get("thumbUpCount") or 0),
+                        # ⚠ 2026-12-11：记录扫描时刻的 updateTime（同 dahkg）。
+                        #   实测 19:50 档帖 43157645 源站在采集窗口内追加了 3 张图
+                        #   （20:07 上传，本档 19:50 触发、20:08 merge）→
+                        #   「声明 4 / 实际 1」被判漏图 → 整轮失败。
+                        #   这不是漏图：采集时源站确实只有 1 张。
+                        "updateTime": raw.get("updateTime"),
                     },
                 )
             if hit:
@@ -1305,6 +1318,21 @@ def reconcile_images(
     no_detail_posts: list[dict] = []
     # 采样漂移（merge 重扫的 imgTotal 与采集时刻不同步，|delta| ≤ 2）→ 如实记录不判失败
     drift_posts: list[dict] = []
+    # ⚠ 2026-12-11 根因修复（19:50 档 tuku 帖 43157645 被判漏图 → 整轮失败）：
+    #   源站在**采集窗口内**给旧帖追加图片 → 分片采集时 1 张、merge 重扫时 4 张
+    #   → 「声明 4 / 实际 1，delta -3」→ 判我们漏图。
+    #
+    #   实测时间线：
+    #     19:50:05  本档触发
+    #     20:07:28  源站追加 3 张图（URL 里的 20261210200728）
+    #     20:08     merge 重扫 → 看到 4 张
+    #   产物 updateTime = 1796823824003（采集时的版本）
+    #   源站 updateTime = 1796904448722（改后版本）→ **两者不等就是硬证据**
+    #
+    #   这不是漏图：采集那一刻源站确实只有 1 张。20:40 档已正确抓到 4 张。
+    #   判据用 updateTime 不等（不是放宽阈值），真漏图（updateTime 相同但数量不符）
+    #   仍然判失败。
+    modified_posts: list[dict] = []
     # 真不符（差额 ≥3 且帖内容正常）→ 判失败；必须逐条留证，否则无从判断漏图还是源站改帖
     mismatch_posts: list[dict] = []
     # ⚠ 2026-12-07 根因修复（实测 12:00 档 341 期：声明 1561 / 实际 1342 / 不符 22 →
@@ -1495,9 +1523,39 @@ def reconcile_images(
                     or not str(post.get("text") or "").strip()
                 )
                 _drift_only = abs(delta) <= 2
+                # ⚠ 2026-12-11：源站在采集**之后**改过这个帖 → declared 不可信。
+                #   判据是 updateTime 不等（硬证据），不是放宽阈值：
+                #     产物 updateTime = 分片采集时刻看到的版本
+                #     unionMeta updateTime = merge 重扫时刻看到的版本
+                #   两者不等 = 源站在这期间改过帖（增删图片/编辑）。
+                #
+                #   实测 19:50 档 tuku 帖 43157645：
+                #     产物 1796823824003 vs 源站 1796904448722 → 不等
+                #     源站 20:07:28 追加了 3 张图（本档 19:50 触发、20:08 merge）
+                #     → 「声明 4 / 实际 1」被判漏图 → 整轮 failure
+                #   而 20:40 档已正确抓到 4 张，证明不是我们漏抓。
+                #
+                #   ⚠ 只在**两边都有 updateTime** 时才比（缺字段不能当 0 用）。
+                #   ⚠ updateTime 相同但数量仍不符 → 照旧判失败（那才是真漏图）。
+                _scan_ut = (union_meta.get(str(aid)) or {}).get("updateTime")
+                _prod_ut = post.get("updateTime")
+                _modified_by_origin = False
+                if _scan_ut not in (None, "") and _prod_ut not in (None, ""):
+                    try:
+                        _modified_by_origin = int(_scan_ut) != int(_prod_ut)
+                    except (TypeError, ValueError):
+                        _modified_by_origin = False
                 if _is_deleted_post(post):
                     # 源站已删帖：列表行仍声明 imgTotal，详情只剩残留 → 记清单，不判失败
                     deleted_posts.append({"articleId": aid, "declared": declared, "actual": got})
+                elif _modified_by_origin:
+                    # 源站在采集之后改过这个帖 → declared 反映的是改后状态，
+                    # 不是我们漏图。记清单（含两边 updateTime 供复核），不判失败。
+                    modified_posts.append(
+                        {"articleId": aid, "declared": declared, "actual": got,
+                         "delta": delta, "scanUpdateTime": _scan_ut,
+                         "productUpdateTime": _prod_ut}
+                    )
                 elif _no_detail:
                     # 详情没抓到（text 空 或 detailError）→ 无据可核对，如实记录不判失败
                     no_detail_posts.append(
@@ -1666,6 +1724,9 @@ def reconcile_images(
         "noDetailPostsCount": len(no_detail_posts),
         "driftPosts": drift_posts[:30],
         "driftPostsCount": len(drift_posts),
+        # ⚠ 2026-12-11：源站在采集之后改过帖（updateTime 不等）→ 不判失败，但要留证
+        "modifiedPosts": modified_posts[:30],
+        "modifiedPostsCount": len(modified_posts),
         "placeholderPosts": placeholder_posts[:30],
         "placeholderPostsCount": len(placeholder_posts),
         "mismatchPostList": mismatch_posts[:30],
