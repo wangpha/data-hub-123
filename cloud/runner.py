@@ -1096,15 +1096,22 @@ def do_plan(args) -> int:
             #   而不是直接当 0%。实测命中率才是可信依据。
             _hit_source = "缓存池"
             if _est_hit <= 0.0:
+                _hr_path = _resolve_state_dir(args, work) / f"hitrate_{source}.json"
                 try:
-                    _hr = _guard.load_json(
-                        _resolve_state_dir(args, work) / f"hitrate_{source}.json", {}
-                    )
+                    _hr = _guard.load_json(_hr_path, {})
                     if isinstance(_hr, dict) and _hr.get("hitRate") is not None:
                         _est_hit = max(0.0, min(0.95, float(_hr["hitRate"])))
-                        _hit_source = "上轮实测命中率"
-                except Exception:  # noqa: BLE001 - 读不到就保持 0（保守，不高估容量）
-                    pass
+                        _hit_source = f"上轮实测命中率（{_hr_path.name}）"
+                    else:
+                        # ⚠ 2026-12-10：读不到必须明说，不能静默当 0%。
+                        #   静默 0% 会让 plan 按「100% 新识别」估算 → 容量虚高 →
+                        #   分片截断（实测 15:00 档 582 张图 not_processed）。
+                        _hit_source = (
+                            f"⚠ 无实测命中率（{_hr_path} 不存在或无 hitRate 字段）"
+                            f" → 按 0% 保守估算，容量会被高估"
+                        )
+                except Exception as _exc:  # noqa: BLE001 - 读不到就保持 0（保守）
+                    _hit_source = f"⚠ 读实测命中率失败（{type(_exc).__name__}）→ 按 0% 保守估算"
             _HIT_COST = 0.05          # 命中缓存的单图成本（实测 ~0.05s）
             _MISS_COST = 1.0          # 未命中的单图成本
             log(

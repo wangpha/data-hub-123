@@ -162,3 +162,52 @@ def test_plan_uses_measured_hit_rate_when_pool_unavailable():
     assert 'f"hitrate_{source}.json"' in src, (
         "必须读 hitrate_<源>.json —— 那是 merge 落盘的实测命中率"
     )
+
+
+def test_publish_commits_hitrate_to_data_repo():
+    """publish 必须把 hitrate_<源>.json 提交进数据仓，否则 plan 永远读不到。
+
+    ## 根因（2026-12-10 实测）
+
+    merge 每次都写 hitrate（日志：「已落盘实测命中率 hitrate_dahkg.json：35%」），
+    但 publish 的 state 白名单**漏了它**：
+
+        for pat in "user_shard_$S.json" "snapshot_$S"_*.json "hashsnapshot_$S"_*.json \
+                   "imagecost_$S.json" "pending_$S.json" "current_period_$S.json"; do
+
+    数据仓 state 目录实查（`gh api repos/wangpha/data-hub-123-store/contents/state`）：
+        有 user_shard_aocai/dahkg/tuku.json
+        **无任何 hitrate_*.json**
+
+    → plan 阶段读不到 → 估算命中率恒为 0% → 每张图按 100% 新识别算成本
+    → 全片预估 460.5 分钟（虚高）→ 容量误判 → 15:00 档截断 582 张图。
+
+    而 plan job **不 restore actions/cache**（只检出数据仓），
+    所以 hitrate 只能靠 publish 提交进数据仓这一条路。
+    """
+    path = _REPO / ".github" / "workflows" / "crawl.yml"
+    if not path.is_file():
+        pytest.skip("找不到 crawl.yml")
+    src = path.read_text(encoding="utf-8")
+
+    assert '"hitrate_$S.json"' in src, (
+        "publish 的 state 白名单必须包含 hitrate_$S.json —— "
+        "实测数据仓 state 里没有任何 hitrate_*.json，"
+        "导致 plan 永远读不到实测命中率、容量估算恒按 0%。"
+    )
+
+
+def test_plan_logs_when_hitrate_missing():
+    """plan 读不到实测命中率时必须明说，不能静默当 0%。
+
+    静默 0% 会让容量被高估而不留痕迹 —— 实测 15:00 档就是这么炸的。
+    """
+    path = _REPO / "cloud" / "runner.py"
+    if not path.is_file():
+        pytest.skip("找不到 cloud/runner.py")
+    src = path.read_text(encoding="utf-8")
+
+    assert "无实测命中率" in src, (
+        "plan 读不到 hitrate 时必须如实记录「无实测命中率」，"
+        "不能静默按 0% 估算 —— 那会让容量虚高且无迹可循"
+    )

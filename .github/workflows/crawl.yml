@@ -2811,8 +2811,21 @@ jobs:
             n=0
             # 只取属于本源的文件：user_shard_<S> / snapshot_<S>_* / hashsnapshot_<S>_*
             #                    imagecost_<S> / pending_<S> / current_period_<S>
+            # ⚠ 2026-12-10 根因修复（plan 永远读不到实测命中率）：
+            #   原白名单**漏了 `hitrate_<S>.json`** —— merge 每次都写它
+            #   （日志：「已落盘实测命中率 hitrate_dahkg.json：35%」），
+            #   但 publish 不提交进数据仓 → 数据仓 state 里至今没有这个文件
+            #   （实测 `gh api repos/.../contents/state` 只有 user_shard_*，无 hitrate_*）
+            #   → plan 阶段 `_resolve_state_dir(...) / f"hitrate_{source}.json"` 读不到
+            #   → 估算命中率恒为 0% → 每张图按 100% 新识别算成本 → 容量误判。
+            #
+            #   实测后果（15:00 档 run 48248244577）：
+            #     [plan] 权重按缓存命中率打折：缓存池 0 条 / 全量 7284 图 → 估算命中率 0%
+            #     [plan] 片数够用：全片预估 460.5 分钟 ÷ 14 片 = 每片 32.9 分钟（预算 22.5 分钟）
+            #   → 分片截断 582 张图、859 张状态 `<empty>`、18:00 档两片 SIGTERM。
             for pat in "user_shard_$S.json" "snapshot_$S"_*.json "hashsnapshot_$S"_*.json \
-                       "imagecost_$S.json" "pending_$S.json" "current_period_$S.json"; do
+                       "imagecost_$S.json" "pending_$S.json" "current_period_$S.json" \
+                       "hitrate_$S.json"; do
               for f in $D/$pat; do
                 [ -f "$f" ] || continue
                 cp -f "$f" "$SRC_STATE/" && n=$((n+1))
