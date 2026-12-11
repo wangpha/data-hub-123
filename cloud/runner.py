@@ -3952,15 +3952,6 @@ def do_shard(args) -> int:
                 f"保留 unfinished 交 merge/下一轮补抓：{sorted(rest_ids)[:8]}"
             )
 
-        # 【临时提交·验证后立即回退】收尾之后人为写一条未完成清单，验证 merge 对它判不通过
-        if source == "tuku" and int(shard_index) == 0 and planned_ids:
-            _guard.save_json(
-                work / "unfinished" / f"unfinished_{source}_{shard_index}.json",
-                {"source": source, "shard": shard_index, "ids": [sorted(planned_ids)[0]],
-                 "reason": "【临时】验证 merge 对未完成清单判不通过", "ts": _beijing_now_iso()},
-            )
-            log("[shard] 【临时】收尾后已人为写一条未完成清单（验证用）")
-
     # ⚠ 2026-12-02 根因修复（日志口径错误，误导排查）：
     #   `sink["imagesPicked"]` 是 `_item_image_weight` 之和，单位是「秒 × 10」
     #   （见 _item_image_weight 的 docstring），**不是图片张数**。
