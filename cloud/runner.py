@@ -3815,7 +3815,7 @@ def do_shard(args) -> int:
             _rest_imgs = sum(max(1, int(cost.get(a, 1))) for a in rest_ids)
             log(
                 f"[shard] ⏱ 分片容量内只能处理 {len(taken)} 帖（{budget_dec['shard_capacity']} 图），"
-                f"剩余 {len(rest_ids)} 帖写入 unfinished_{source}_{shard_index}.json 交 merge 补抓"
+                f"剩余 {len(rest_ids)} 帖写入 unfinished_{source}_{shard_index}.json（merge 将判本档不通过）"
             )
             # ⚠ 2026-12-08 根因修复（用户实测「341 期内容少三分之二」）：
             #   原来这里只报「帖数」，不报「图数」，而且截断后 merge 是 summary 模式
@@ -3915,7 +3915,7 @@ def do_shard(args) -> int:
                 "ts": _beijing_now_iso(),
             },
         )
-        log(f"[shard] ⚠ {len(_miss)} 帖补不上，已写 unfinished 交 merge：{sorted(_miss)[:8]}")
+        log(f"[shard] ⚠ {len(_miss)} 帖补不上，已写 unfinished 清单（merge 将判本档不通过）：{sorted(_miss)[:8]}")
     else:
         # ⚠ 2026-11-24 根因修复（run 45291007783 实测：merge 报「分片遗留 563 帖」→
         #   误补抓 34 帖 → 那 34 帖没有图片/OCR → fullText 缺失率 36.4% → 整轮失败）：
@@ -3953,7 +3953,7 @@ def do_shard(args) -> int:
         elif rest_ids:
             log(
                 f"[shard] ⏸ 本片有 {len(rest_ids)} 帖因容量截断未处理 → "
-                f"保留 unfinished 交 merge/下一轮补抓：{sorted(rest_ids)[:8]}"
+                f"保留 unfinished 清单（merge 将判本档不通过，不交接下一档）：{sorted(rest_ids)[:8]}"
             )
 
     # ⚠ 2026-12-02 根因修复（日志口径错误，误导排查）：
