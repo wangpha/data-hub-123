@@ -26,8 +26,9 @@
 ## 本测试防什么回归
 1. `_transient_image_error` 必须认 `abandoned` / `hard cap`（与 timeout 同档）
 2. 但 404/403 仍判永久错误、429 限流仍不重试 —— **不能放宽**
-3. `reconcile_images`：分片记了 abandoned 的图，即使 probe 说 200，也降级为
-   unavailable（不阻塞）；**分片没记错误的真漏图仍判失败**
+3. `reconcile_images`（2026-12-12 改）：分片记了 abandoned 的图，只要源站求证说图在，
+   就是没下到 → **判不通过**。原来把它降级成 unavailable 放行、再写台账交下一档，
+   那是把没完成的往后排（用户明确禁止），详见 test_image_gap_is_not_handed_off.py。
 """
 from __future__ import annotations
 
@@ -82,7 +83,7 @@ def test_transient_image_error(error, expected, why):
     assert _transient_image_error(error) is expected, why
 
 
-# ---------------------------------------------------------------- 端到端：降级
+# ---------------------------------------------------------------- 端到端：判定
 def _post(aid, images):
     return {"articleId": aid, "text": "正文", "images": images, "replies": []}
 
@@ -102,30 +103,30 @@ def _patch_probe(monkeypatch, kind="recoverable"):
     )
 
 
-def test_abandoned_images_downgraded_not_failed(monkeypatch):
-    """分片记 abandoned + probe 说 200 → 降级为 unavailable，整轮通过。"""
+def test_abandoned_images_fail_when_source_still_has_them(monkeypatch):
+    """分片记 abandoned + probe 说 200 → 图在源站却没下到 → 不通过，不降级、不交接。"""
     _patch_probe(monkeypatch)
     posts = [_post(5001, [_img(f"https://x/{i}.png", "abandoned: hard cap reached")
                           for i in range(3)])]
     scan = {"unionMeta": {"5001": {"imgTotal": 3}}}
     r = rec.reconcile_images(posts, scan, require_files=None, probe_bad_images=True)
-    assert r["passed"] is True, r
-    assert r["retryableImages"] == 0, "abandoned 不该算「能下到却没下」"
-    assert r["unavailableImages"] == 3, "应降级为源站不可用"
+    assert r["passed"] is False, r
+    assert r["retryableImages"] == 3, "源站还有的图没下到，就是「能下到却没下」"
+    assert r["unavailableImages"] == 0, "不得再降级成源站不可用放行"
 
 
 def test_real_missing_images_still_fail(monkeypatch):
-    """分片**没记错误** + probe 说 200 → 真漏图，必须失败（超过容错阈值）。"""
+    """分片**没记错误** + probe 说 200 → 真漏图，必须失败。"""
     _patch_probe(monkeypatch)
     posts = [_post(4001, [_img(f"https://x/{i}.png") for i in range(3)])]
     scan = {"unionMeta": {"4001": {"imgTotal": 3}}}
     r = rec.reconcile_images(posts, scan, require_files=None, probe_bad_images=True)
-    assert r["passed"] is False, "真漏图不能被降级放过"
+    assert r["passed"] is False, "真漏图不能放过"
     assert r["retryableImages"] == 3
 
 
-def test_permanent_errors_not_downgraded(monkeypatch):
-    """404 是源站已删，归 unrecoverable，不阻塞但也不算降级。"""
+def test_permanent_errors_do_not_fail(monkeypatch):
+    """404 是源站已删，归 unrecoverable，不判失败。"""
     _patch_probe(monkeypatch, kind="absent")
     posts = [_post(6001, [_img("https://x/gone.png", "404 Not Found")])]
     scan = {"unionMeta": {"6001": {"imgTotal": 1}}}

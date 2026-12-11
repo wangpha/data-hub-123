@@ -843,6 +843,10 @@ def do_plan(args) -> int:
     #     · 处理完由 merge 从台账里删掉；连续 3 档做不完 → 标 stuck 并如实上报
     #
     #   注意：并入的是「本期」的待办。换期后台账自动作废（新期是新帖）。
+    #
+    #   ⚠ 2026-12-12：上面「merge 结束时把本档未完成写进台账」已取消 —— 用户规则：
+    #     不能把没完成的任务交给别的。merge 现在不往台账新增任何条目；下面保留读取
+    #     只为兼容旧数据（并入的帖本来就在本轮全量扫描清单里）。
     _pending_ids: list[int] = []
     _pending_stuck: list[int] = []
     try:
@@ -4705,40 +4709,10 @@ def do_merge_summary(args) -> int:
                     f"{'…' if len(extra) > 20 else ''}")
             if not missing and not extra:
                 log("[merge-summary]    plan 里没有 id 列表 → 只能看各片上报数")
-            # ⚠ 2026-11-27 根因修复（数据完整性最后一处断链）：
-            #
-            #   本函数末尾（L4298 附近）有「跨档待补台账」写入，但它在 `raise SystemExit(41)`
-            #   **之后**才执行 —— 而 raise 会直接终止进程。
-            #   → 只要判定失败（真缺帖），台账就永远写不进去 → 缺的帖下一轮不会被补抓。
-            #   这是「补抓链在最需要它的场景（缺帖）下恰好断掉」的第二处同类缺陷
-            #   （第一处是 L3583 注释里记录的 unfinished 收集顺序问题）。
-            #
-            #   实测 run 45974935720：分片 dahkg#5 因 apt 源 403（微软源临时故障）
-            #   启动即失败 → 它负责的 112 帖没有任何 unfinished 记录 → merge 判「真漏帖」
-            #   → raise(41) → 台账没写 → 112 帖永久丢失。
-            #
-            #   修法：**在 raise 之前**把缺失帖写进 pending 台账（reason=missing），
-            #         下一轮 plan 会强制并入 union_ids 重新抓。
-            if missing:
-                try:
-                    from . import _pending as _pend_fail
-
-                    _sd_fail = _resolve_state_dir(args, work)
-                    _fail_now = {int(x): "missing" for x in missing if int(x) > 0}
-                    _led_now = _pend_fail.merge_pending(
-                        _sd_fail, source, int(plan.get("period") or 0),
-                        newly_failed=_fail_now,
-                        done_ids={int(p_.get("articleId") or 0) for p_ in merged if p_.get("articleId")},
-                    )
-                    log(
-                        f"[merge-summary] 📌 判失败前先把 {len(_fail_now)} 帖缺帖写入待补台账"
-                        f"（共 {_led_now.get('count', 0)} 帖待下档补）→ 不会永久丢失"
-                    )
-                except Exception as _exc:  # noqa: BLE001 - 台账写失败不改变原判定
-                    log(
-                        f"[merge-summary] ⚠ 缺帖写台账失败（缺帖仍会如实报失败）："
-                        f"{type(_exc).__name__}: {_exc}"
-                    )
+            # ⚠ 2026-12-12：原来在 raise 之前把缺失帖写进跨档待补台账（交下一档补抓）。
+            #   用户规则：不能把没完成的任务交给别的。本档判不通过后 publish 被跳过，
+            #   台账本就到不了数据仓；下一档 plan 的清单是本期全量扫描结果（不是增量），
+            #   这些帖下一档本来就会处理。所以直接判不通过，原因回分片侧去查。
             raise SystemExit(41)
 
     # ---------- ④ 排序（list.json 原始顺序）----------
@@ -5155,15 +5129,12 @@ def do_merge_summary(args) -> int:
             f"{sorted(_unfinished_ids)[:15]} → 本档判不通过；merge 只整合，不接手分片的采集"
         )
 
-    # ⚠ 2026-11-26 根因修复（跨档闭环断开 —— 与 do_plan 里「读待补台账」成对）：
-    #
-    #   上面只是「如实报告」，但 unfinished 文件本身**随 run 一起销毁**，
-    #   下一档 plan 无从知道哪些帖还没做完 → 永久残缺。
-    #
-    #   现在把本档结果并进跨档台账 state/pending_<源>.json：
+    # 跨档待补台账 state/pending_<源>.json 的收尾（与 do_plan 里「读待补台账」成对）：
+    #   ⚠ 2026-12-12：本档不再往台账里新增任何条目（分片未完成的帖、图片没下到的帖、
+    #     缺帖都不写 —— 用户规则：不能把没完成的任务交给别的）。这里只做两件事：
     #     · 已完整处理完的（在 merged 里）→ 从台账删除
-    #     · 仍缺的（在 unfinished 里但不在 merged）→ tries += 1，连续 3 次标 stuck
-    #   下一档 plan 会 load 这个台账并强制并入 union_ids。
+    #     · 旧版本代码留下的条目（不在产物里）→ 原样保留并如实上报
+    #     下一档 plan 的清单是本期全量扫描结果，不依赖这份台账。
     try:
         from . import _pending as _pend2
 
@@ -5171,76 +5142,30 @@ def do_merge_summary(args) -> int:
         # ⚠ 2026-12-12（用户规则：不能把没完成的任务交给别的）：分片未完成的帖不再写进跨档台账。
         #   有未完成清单时本档已在 ⑨b-2 判不通过、不发布，台账本就传不出去；
         #   日志再写「待下档继续」就是把问题往后排。下一档 plan 本来就全量扫描本期帖子。
-        _fail_map: dict[int, str] = {}
         if _unfinished_ids:
-            log(f"[merge] 分片未完成的 {len(_unfinished_ids)} 帖不写入跨档台账：本档不通过、不发布、不交接下一档")
-        # ⚠ 2026-11-27 根因修复：**图片下载失败的帖子也要进待补台账**。
-        #
-        #   原来 _fail_map 只收「帖子级漏帖」（_unfinished_ids），完全不看图片。
-        #   而分片删 unfinished 的判据是「帖子是否都处理完」(`not rest_ids`)，
-        #   所以「帖子跑完了、但图没下下来」这种状态会同时打印：
-        #       [图片] ⚠ 3 轮重试后仍有 79 张失败（如实上报）
-        #       [shard] ✅ 本片无遗漏 → 删除开跑前预写的 unfinished
-        #   → 台账 count=0 → 下一轮不补 → 该帖文字版永久缺图。
-        #
-        #   实测 run 45969047428（tuku 源站 522）：939 张图失败、65 帖受影响，
-        #   而 pending_tuku.json 是 count=0。
-        #
-        #   修法：**就地扫 merged 里每张图的 downloadStatus**（不依赖防线2 的 _image_check，
-        #         因为那个在本块之后才算出），非 exists/downloaded/cached 的即失败，
-        #         把所属帖子写进台账（reason=image_failed），下一轮 plan 强制并入 union_ids。
-        _OK_DL = {"exists", "downloaded", "cached"}
-        _img_fail_ids: set[int] = set()
-
-        def _scan_bad_images(_obj, _aid: int) -> None:
-            if isinstance(_obj, dict):
-                if "downloadStatus" in _obj or ("url" in _obj and "localPath" in _obj):
-                    _st = str(_obj.get("downloadStatus") or "")
-                    if _st and _st not in _OK_DL:
-                        _img_fail_ids.add(_aid)
-                for _v in _obj.values():
-                    _scan_bad_images(_v, _aid)
-            elif isinstance(_obj, list):
-                for _v in _obj:
-                    _scan_bad_images(_v, _aid)
-
-        for _p_ in merged:
-            try:
-                _aid_p = int(_p_.get("articleId") or 0)
-            except (TypeError, ValueError):
-                continue
-            if _aid_p > 0:
-                _scan_bad_images(_p_, _aid_p)
-        if _img_fail_ids:
-            log(
-                f"[merge] 📌 图片下载失败的帖子 {len(_img_fail_ids)} 个 → 写入待补台账"
-                f"（下一轮重新下载这些图）：{sorted(_img_fail_ids)[:8]}"
-            )
-            for _aid_i in _img_fail_ids:
-                _fail_map.setdefault(_aid_i, "image_failed")
-        # 台账里已有、且本档既没在产物里、也不在 unfinished 里的（异常消失）也要保留
-        _led = _pend2.load_pending(_resolve_state_dir(args, work), source,
-                                   int(plan.get("period") or 0))
-        for _k in (_led.get("items") or {}):
-            try:
-                _aid = int(_k)
-            except (TypeError, ValueError):
-                continue
-            if _aid not in _done_ids and _aid not in _fail_map:
-                _fail_map[_aid] = (str((_led["items"].get(_k) or {}).get("reason") or "carried"))
+            log(f"[merge] 分片未完成的 {len(_unfinished_ids)} 帖不写跨档台账：本档不通过、不发布、不交接下一档")
+        # ⚠ 2026-12-12：图片没下到的帖也不再进这份台账（原来 reason 记为图片失败，下一轮
+        #   plan 强制并入重下）。那是把分片没做完的活交给下一档；实测 run 48873184845
+        #   aocai 3 张图（源站 503）就是这样被放行后交接的。现在这类图由防线2 向源站求证：
+        #   图在 / 源站取不到 → 本档不通过、不发布；源站确认已删 → 记清单。
+        # 台账里已有、但不在本档产物里的条目，只能来自旧版本代码 → 原样保留、如实上报。
+        _legacy = sorted(
+            int(_k)
+            for _k in (_pend2.load_pending(
+                _resolve_state_dir(args, work), source, int(plan.get("period") or 0),
+            ).get("items") or {})
+        )
         _led_out = _pend2.merge_pending(
             _resolve_state_dir(args, work), source, int(plan.get("period") or 0),
-            newly_failed=_fail_map, done_ids=_done_ids,
+            newly_failed={}, done_ids=_done_ids,
         )
-        if _led_out.get("count"):
+        if _legacy:
             log(
-                f"[merge] 📌 跨档待补台账已更新：{_led_out['count']} 帖待下档继续"
-                f"（其中 {_led_out.get('stuckCount', 0)} 帖已连续 3 档未完成）"
+                f"[merge] 📌 跨档待补台账里有 {len(_legacy)} 条旧版本代码留下的条目"
+                f"（不在本档产物里，仅如实上报；本档不新增、不交接）：{_legacy[:8]}"
             )
-            if _led_out.get("stuckCount"):
-                log(f"[merge] ⚠ stuck 帖（不再无限重试，如实上报）：{_pend2.stuck_ids(_resolve_state_dir(args, work), source, int(plan.get('period') or 0))[:8]}")
         else:
-            log("[merge] 📌 跨档待补台账已清空（本档全部处理完毕）")
+            log("[merge] 📌 跨档待补台账已清空（本档不新增、不交接下一档）")
     except Exception as _exc:  # noqa: BLE001 - 台账写失败不能拖垮 merge
         log(f"[merge] ⚠ 更新跨档待补台账失败（不影响本轮产物）：{type(_exc).__name__}: {_exc}")
 

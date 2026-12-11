@@ -13,9 +13,15 @@ import socket
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from ._period import normalize_period
+
+
+#: 求证时视为重定向的状态码，以及最多跟随几跳。
+#: aocai 图床 api.mnvtp.com 对存在的图回 302 → 阿里云 OSS 签名直链（run 48873184845 实测）。
+_PROBE_REDIRECT_CODES = (301, 302, 303, 307, 308)
+_PROBE_MAX_REDIRECTS = 3
 
 
 # ---------------------------------------------------------------------------
@@ -1021,13 +1027,14 @@ def probe_image_urls(
 
     | 源站返回 | 分类 | 判定 | 依据 |
     |---|---|---|---|
-    | 200/206 且有字节 | `recoverable` | **硬失败** | 我们能下到却没下 → 是我们的缺陷 |
+    | 200/206 且有字节（含 302 跳到 OSS 后的 200） | `recoverable` | **硬失败** | 图在源站却没下到 → 本档产物不完整 |
     | 404/403/410，或 200 但 0 字节 | `absent` | 记清单不阻塞 | 源站物理不可救（空文件已见） |
-    | 5xx / 429 | `unavailable` | 记清单不阻塞 | **源站自己不可用**（2026-11-16 实测 13 张全 503） |
-    | 超时 / 连接错误 | `unknown` | 记清单不阻塞 | 网络问题，不能归罪于数据 |
+    | 5xx / 429 | `unavailable` | **硬失败** | 源站此刻取不到，图同样没下到 |
+    | 超时 / 连接错误 / 重定向被拒 | `unknown` | **硬失败** | 无法确认源站有没有，图同样没下到 |
 
-    一刀切判失败会把「源站 503」变成永远过不了的门禁；
-    一刀切放过就会掩盖真的漏图。只有 `recoverable` 才是我们该负责的。
+    ⚠ 2026-12-12（用户规则：不许放宽阈值、不许把没完成的交给下一档）：
+      后两类原来「记清单不阻塞」，再由 merge 写进跨档台账交下一档 —— 那是把问题往后排。
+      现在没下到的图只有「源站确认已无此图」才算过；原因回分片侧去查。
     """
     import time as _time
 
@@ -1045,24 +1052,49 @@ def probe_image_urls(
         #   （见 safe_probe_url）。不通过则如实记 unknown，不请求、不阻塞。
         _allowed, _why = safe_probe_url(url)
         if not _allowed:
-            result[url] = {"verdict": "unknown", "detail": {"error": f"拒绝求证：{_why}"}}
+            result[url] = {"kind": "unknown", "error": f"拒绝求证：{_why}"}
             return
-        for attempt in range(1, attempts + 1):
-            try:
-                # allow_redirects=False：重定向可能指向内网（SSRF 经典绕过）
+
+        def _fetch() -> tuple[int, int]:
+            """GET 并跟随重定向，返回（最终状态码，读到的字节数）。
+
+            ⚠ 2026-12-12 根因修复（run 48873184845：aocai 3 张图分片没下到，本档却判通过）：
+              aocai 图床对存在的图回 302 → OSS 签名直链。原来 allow_redirects=False 且
+              把 302 记成 unknown（不阻塞）→ 图在源站明明存在，却被放行并交给下一档。
+              现在逐跳跟随。每一跳都单独过 safe_probe_url —— 用 allow_redirects=True
+              会让 requests 直接打向 Location，绕过域名校验（SSRF）。
+              某一跳被拒或超过跳数上限 → 抛 ValueError（由调用方记 unknown）。
+            """
+            target = url
+            for _ in range(_PROBE_MAX_REDIRECTS + 1):
                 resp = requests.get(
-                    url, timeout=timeout, headers={"Range": "bytes=0-2047"},
+                    target, timeout=timeout, headers={"Range": "bytes=0-2047"},
                     stream=True, allow_redirects=False,
                 )
-                code = resp.status_code
-                got = 0
                 try:
-                    for chunk in resp.iter_content(1024):
-                        got += len(chunk)
-                        if got >= 2048:
-                            break
+                    code = resp.status_code
+                    location = (
+                        resp.headers.get("Location") if code in _PROBE_REDIRECT_CODES else None
+                    )
+                    got = 0
+                    if location is None:
+                        for chunk in resp.iter_content(1024):
+                            got += len(chunk)
+                            if got >= 2048:
+                                break
                 finally:
                     resp.close()
+                if location is None:
+                    return code, got
+                target = urljoin(target, location)
+                _ok, _why = safe_probe_url(target)
+                if not _ok:
+                    raise ValueError(f"拒绝跟随重定向：{_why}")
+            raise ValueError(f"重定向超过 {_PROBE_MAX_REDIRECTS} 跳，停止跟随")
+
+        for attempt in range(1, attempts + 1):
+            try:
+                code, got = _fetch()
                 detail = {"httpStatus": code, "bytes": got, "attempts": attempt}
                 if code in (200, 206):
                     verdict = "recoverable" if got > 0 else "absent"
@@ -1088,6 +1120,11 @@ def probe_image_urls(
                     break
                 verdict = "unknown"
                 break
+            except ValueError as exc:
+                # 重定向被拒 / 超过跳数：这张图无法确认，如实记 unknown（防线2 会判不通过）
+                detail = {"error": str(exc)[:120], "attempts": attempt}
+                verdict = "unknown"
+                break
             except Exception as exc:  # noqa: BLE001 - 超时/连接失败属可重试
                 detail = {"error": f"{type(exc).__name__}: {str(exc)[:100]}", "attempts": attempt}
                 verdict = "unknown"
@@ -1095,8 +1132,10 @@ def probe_image_urls(
                     _time.sleep(1.0 * attempt)
                     continue
         result[url] = {**detail, "kind": verdict}
-        if verdict != "recoverable":
-            say(f"[求证图片] {verdict} {detail.get('httpStatus', '')} -> 记清单（不阻塞）：{url[-60:]}")
+        if verdict == "absent":
+            say(f"[求证图片] absent {detail.get('httpStatus', '')} -> 源站已无此图（记清单，不判失败）：{url[-60:]}")
+        elif verdict != "recoverable":
+            say(f"[求证图片] {verdict} {detail.get('httpStatus', '')} -> 源站此刻取不到，本档不通过：{url[-60:]}")
 
     # ⚠ 2026-11-24 根因修复（run 45262734964 实测：防线2 求证 321 张图花了 20 分 5 秒）：
     #   原实现是 `for url in urls:` **纯串行**，每张最多 3 次尝试 × timeout 15s
@@ -1301,13 +1340,6 @@ def _is_deleted_post(post: dict) -> bool:
     return any(m in text for m in DELETED_MARKERS)
 
 
-# ⚠ 2026-11-27：retryable（能下到却没下）的容忍上限。
-#   仅当**帖级声明与实际 0 不符**（mismatch_total == 0）且**文件真缺失 0**时生效。
-#   这 ≤2 张会在 merge 里写进跨档待补台账，下一轮重新下载 —— 不是放掉，是排队补。
-#   超过 2 张说明是系统性问题（如源站大面积瞬时故障），仍然判失败。
-_TOLERABLE_RETRYABLE = 2
-
-
 def reconcile_images(
     posts: list[dict],
     scan: dict,
@@ -1321,7 +1353,8 @@ def reconcile_images(
     - 回复图不参与 `imgTotal`，单独按 `commentImageCount`/回复内 images 统计并报告；
     - `downloadStatus` 非 exists/downloaded 的，**逐张向源站求证**后分类：
         · 源站物理不可救（404/410/200 但 0 字节）→ 记入 `unrecoverable` 清单，不判失败（文档防线2 第4道）
-        · 能下到 / 超时 / 5xx → `retryable`，**判失败**（说明我们或网络没处理好）
+        · 能下到 / 超时 / 5xx → `retryable`，**判失败**（图没下到，本档产物不完整；
+          原因回分片侧查 —— 不放宽、不写台账交下一档）
     """
     say = log or (lambda message: None)
     union_meta = scan.get("unionMeta") or {}
@@ -1364,17 +1397,12 @@ def reconcile_images(
     unrecoverable_total = 0
     unavailable_total = 0
     unknown_total = 0
-    # ⚠ 2026-12-04：源站限流（HTTP 429）单独计数。
-    #   实测 aocai 483 张图因 OSS 429 无法下载，被误判「能下到却没下」→ 整轮 failure。
-    #   限流既不是我方漏图也不是源站删图，重试只会加剧 → 记清单不阻塞。
+    # 源站限流（HTTP 429）单独计数（如实上报）。
     rate_limited_total = 0
     missing_file_total = 0
     no_declared = 0
     bad_urls: list[str] = []
-    #: 分片下载时记录的真实错误码：{url: "522 Server Error: ..."}。
-    #: 用于区分「源站瞬时故障」与「我方没下」（2026-11-24 修复）。
-    shard_errors: dict[str, str] = {}
-    #: 2026-12-04：被判定为「源站限流」的 URL 集合（用于从 retryable 里剔除）。
+    #: 2026-12-04：被判定为「源站限流」的 URL 集合（用于按 URL 去重后报数）。
     url_is_rate_limited: set[str] = set()
     # 图片文件是否存在**只能**在有图片的目录里检查。
     # 数据仓按设计不含 images（4.2：图片不上仓库），拿仓库目录来查会把 243 张全判缺失。
@@ -1429,16 +1457,8 @@ def reconcile_images(
             url = str(img.get("url") or "")
             if url:
                 bad_urls.append(url)
-                # ⚠ 2026-11-24 根因修复（run 45236807256 实测：防线2「能下到却没下 433」）：
-                #   分片在下载时已经把**真实错误码**写进 downloadError
-                #   （实测值：「522 Server Error: <none> for url: ...」）。
-                #   但原代码只把 url 传给 probe，probe 再过几分钟重新求证 ——
-                #   那时源站已恢复 → 200 → 判成 recoverable（我方缺陷）→ 防线2 不通过。
-                #   现在把分片当时的错误码一起带上，probe 可据此判断
-                #   「当时是源站瞬时故障」而不是「我方没下」。
                 _derr = str(img.get("downloadError") or img.get("error") or "")
                 if _derr:
-                    shard_errors[url] = _derr
                     # 2026-12-04：限流图在收集时就地计数。
                     #   不能依赖 rows[].badUrls —— 它被截断成 [:5]，50 张只能数到 5。
                     #   （这个截断也让原 retryable_total 在非 probe 分支最多数到每帖 5 张，
@@ -1492,7 +1512,6 @@ def reconcile_images(
                 bad_urls.append(_u)
                 _derr2 = str(_img.get("downloadError") or _img.get("error") or "")
                 if _derr2:
-                    shard_errors[_u] = _derr2
                     if ("源站限流" in _derr2) or ("ratelimited" in _derr2.lower()) or ("rate_limited" in _derr2.lower()):
                         rate_limited_total += 1
                         url_is_rate_limited.add(_u)
@@ -1626,100 +1645,30 @@ def reconcile_images(
         uniq = list(dict.fromkeys(bad_urls))
         say(f"[防线2] 有 {len(uniq)} 张图下载状态异常，逐张向源站求证…")
         probe = probe_image_urls(uniq, log=log)
-        # ⚠ 2026-11-24 根因修复（run 45236807256 实测：防线2「能下到却没下 433」）：
-        #   分片下载时若失败原因是**源站侧瞬时故障**（Cloudflare 52x / 5xx / 429 /
-        #   超时 / 连接重置），那么 probe 现在（几分钟后）拿到 200 只能说明
-        #   「源站恢复了」，不能证明「我方该下却没下」。
-        #
-        #   实测：`downloadError` 里明确记录着「522 Server Error」，但原代码
-        #   完全忽略它，只看 probe 的 200 → 判 recoverable → 硬失败 → 整轮失败。
-        #
-        #   现在：分片记录的瞬时错误码优先 → 归入 unavailable（记清单，不阻塞）。
-        #   只有「分片记录的是永久错误」或「分片没记录任何错误」才交给 probe 判定。
-        _TRANSIENT_TOKENS = (
-            "timeout", "timed out", "connection", "reset", "aborted",
-            # ⚠ 2026-12-07 根因修复（19:50 档实测：dahkg 402 张求证为 recoverable →
-            #   判「能下到却没下 401」→ 合并失败 → publish 跳过）：
-            #   分片侧到硬上限时把卡住的连接记为 `abandoned: hard cap reached`
-            #   （实测日志：「本批 43 张因超过硬上限被放弃（记为失败，源站无响应）」）。
-            #   这是源站滴流/无响应，与 timeout 等价。但原白名单没有 "abandoned"
-            #   → 降级不生效 → merge 求证时源站已恢复（200）→ 判成我方漏图 → 整档误杀。
-            #   实测证据：分片 20:00 图床滴流，merge 20:34 求证时全部 200。
-            "abandoned", "hard cap",
-            "429", "500", "502", "503", "504",
-            "520", "521", "522", "523", "524", "525", "526", "527", "530",
-            "temporar", "10054", "10060", "远程",
-        )
-        _downgraded = 0
-        for _u, _info in probe.items():
-            if _info.get("kind") != "recoverable":
-                continue
-            _err = (shard_errors.get(_u) or "").lower()
-            if not _err:
-                continue
-            # 2026-12-04：限流（429）优先归入限流清单，与瞬时故障区分
-            if ("源站限流" in _err) or ("ratelimited" in _err) or ("rate_limited" in _err):
-                _info["kind"] = "rate_limited"
-                _info["shardError"] = shard_errors.get(_u, "")[:80]
-                _info["reason"] = "分片下载时源站限流（HTTP 429），非我方漏图"
-                continue
-            if any(tok in _err for tok in _TRANSIENT_TOKENS):
-                _info["kind"] = "unavailable"
-                _info["shardError"] = shard_errors.get(_u, "")[:80]
-                _info["reason"] = "分片下载时为源站瞬时故障，非我方缺陷"
-                _downgraded += 1
-        if _downgraded:
-            say(
-                f"[防线2] {_downgraded} 张图分片记录的失败原因是**源站瞬时故障**"
-                f"（如 522/超时），归入不可恢复清单，不算我方漏图"
-            )
-        # 2026-12-04：限流总数 = 收集阶段按 URL 去重的集合大小。
-        #   收集阶段已对每张限流图 +1，这里只做「按 URL 去重」的归一化，
-        #   不依赖 probe 结果（probe 可能被 mock/部分覆盖）。
+        # ⚠ 2026-12-12 根因修复（用户规则：不许放宽阈值、不许把没完成的交给下一档）：
+        #   原来这里有两处放宽 —— ① 分片把失败原因记成「源站瞬时故障」（5xx/52x/超时/
+        #   abandoned）的 recoverable 图，降级成 unavailable 不阻塞；② 容忍 ≤2 张
+        #   「能下到却没下」。再由 merge 把这些帖写进跨档台账交下一档。
+        #   实测 run 48873184845：aocai 3 张图就是分片遇源站 503 没下到，被放行后交给下一档的。
+        #   现在只认源站求证的事实：图在 = 没下到 → 本档不通过；源站此刻取不到 = 同样没下到
+        #   → 本档不通过。只有源站确认已无此图（absent）才不判失败。原因回分片侧去查。
+        # 限流数 = 收集阶段按 URL 去重后的集合大小（如实上报用）。
         rate_limited_total = len(url_is_rate_limited)
-        # ⚠ 2026-12-09 根因修复（重复计数）：
-        #   上面收集阶段已逐帖累加过 `retryable_total += _reply_bad_total`
-        #   （按**记录数**）。这里 probe 循环又按**唯一 URL** 加一遍 → 同一张图
-        #   被计两次。
-        #
-        #   实测（run 48146356012 三源并发）：
-        #     真实漏图 **5 张**（唯一 URL 5 个）
-        #     逐帖累加 5（帖 1564580×1 / 1564406×2 / 1564462×1 / 1564486×1）
-        #     probe 求证 5 张，其中 4 张判 recoverable
-        #     → retryable_total = 5 + 4 = **9**
-        #     日志：「声明 1110 / 实际 1110 / 能下到却没下 9」← 比真实多 4
-        #
-        #   probe 结果是**权威**（已向源站逐张求证、按 URL 去重），
-        #   所以这里必须从 0 重算，不能继承收集阶段的逐帖累加值。
         retryable_total = 0
         for info in probe.values():
             kind = info.get("kind")
-            if kind == "rate_limited":
-                pass                         # 已在 url_is_rate_limited 中计数（去重后）
-            elif kind == "recoverable":
-                retryable_total += 1          # 我们能下到却没下 → 硬失败
+            if kind == "recoverable":
+                retryable_total += 1          # 图在源站却没下到 → 硬失败
             elif kind == "absent":
                 unrecoverable_total += 1      # 源站物理不可救 → 记清单
             elif kind == "unavailable":
-                unavailable_total += 1        # 源站 5xx/429 → 记清单
+                unavailable_total += 1        # 源站 5xx/429 → 同样没下到 → 硬失败
             else:
-                unknown_total += 1            # 超时/连接错误 → 记清单
+                unknown_total += 1            # 超时/连接错误/重定向被拒 → 硬失败
     else:
-        # 2026-12-04：没有 probe 时，限流数已在收集阶段按 URL 去重计入 rate_limited_total。
-        #   retryable 仍按原有口径（badStatus 条数，受 [:5] 截断）计算，
-        #   再减去其中属于限流的部分；下限 0。
-        _rl_in_rows = sum(
-            1 for r in rows for _u in (r.get("badUrls") or []) if _u in url_is_rate_limited
-        )
-        # ⚠ 2026-12-08：`badStatus` 在 rows 里被截断成 [:5]（明细展示需要），
-        #   拿它求和会让「单帖超过 5 张坏图」少算 —— 这是被 [:5] 掩盖的计数缺陷。
-        #   现在 rows 另带未截断的 `badStatusCount`，求和用它；
-        #   老产物/未设置时退回 len(badStatus)，保持向后兼容。
-        retryable_total = max(
-            0,
-            sum(int(r.get("badStatusCount", len(r["badStatus"]))) for r in rows) - _rl_in_rows,
-        )
+        # 没有向源站求证 → 无从确认是不是源站已删，一律按「没下到」计。
         rate_limited_total = len(url_is_rate_limited)
+        retryable_total = sum(int(r.get("badStatusCount", len(r["badStatus"]))) for r in rows)
 
     problems = [r for r in rows if r["delta"] != 0 or r["badStatus"] or r["missingFiles"]]
     unrecoverable = [{"url": u, **i} for u, i in probe.items() if i.get("kind") == "absent"]
@@ -1760,33 +1709,18 @@ def reconcile_images(
         "filesChecked": files_checkable,
         "probed": bool(probe),
         "problems": problems[:30],
-        # 只有「能下到却没下」「文件缺失」「声明数不符」才算失败；
-        # 源站不可救 / 源站 5xx / 网络超时 一律记清单，不阻塞（文档防线2 第4道）
+        # 判失败：文件缺失 / 声明数不符 / 任何一张没下到的图（recoverable、unavailable、
+        # unknown 都算）。只有源站确认已无此图（absent、corrupt）不算失败。
         #
-        # ⚠ 2026-11-27 根因修复（run 45978219376 实测：整轮因 **1 张图** 失败、publish 被跳过）：
-        #   日志：声明 2057 / 实际 2055 / **不符帖子 0** / 能下到却没下 1 / 源站404或空 0
-        #        不判失败的差额来源：采样漂移（|差额|≤2）2 个
-        #   帖级对账 0 不符、差额已归因于采样漂移、那 1 张也已写进待补台账（下一轮补）。
-        #   但 retryable_total==1 → passed=False → 971 帖全部入不了库。
-        #
-        #   这是**判失败的代价远大于问题本身**：为了 1 张已排队的图，丢掉 971 帖的入库。
-        #   而 probe 的 "recoverable" 本身有时序竞态：
-        #     分片下载时源站 522/超时 → 记失败；几分钟后 merge 求证时源站已恢复 → 200
-        #     → 判 "recoverable"（我方缺陷）。若分片没记 downloadError，降级机制拿不到证据。
-        #
-        #   新判据（严格，不是放宽）：
-        #     · mismatch_total（帖级声明≠实际）必须为 0 —— 一帖不符都不行
-        #     · missing_file_total（文件真缺失）必须为 0
-        #     · retryable 允许 ≤ TOLERABLE_RETRYABLE 张，且**必须同时**满足帖级 0 不符
-        #       （这 2 张会在 merge 里写进待补台账，下一轮重新下载）
-        #     · 超过阈值仍然判失败 —— 大面积「能下到却没下」是系统性问题，不能放
+        # ⚠ 2026-12-12：原来容忍 ≤2 张「能下到却没下」、且把源站 5xx/超时记为不阻塞，
+        #   再靠跨档台账交下一轮补 —— 用户明确禁止（放宽阈值 + 把问题往后排）。
         "passed": (
             mismatch_total == 0
             and missing_file_total == 0
-            and retryable_total <= _TOLERABLE_RETRYABLE
+            and retryable_total == 0
+            and unavailable_total == 0
+            and unknown_total == 0
         ),
-        "tolerableRetryable": _TOLERABLE_RETRYABLE,
-        "retryableTolerated": retryable_total <= _TOLERABLE_RETRYABLE,
     }
 
 
