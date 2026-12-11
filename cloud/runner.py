@@ -3766,8 +3766,11 @@ def do_shard(args) -> int:
                         _hr_measured = max(0.0, min(0.95, float(_hr_v)))
             except Exception as _exc:  # noqa: BLE001 - 读不到就用常量，不影响主流程
                 log(f"[shard] ⚠ 读实测命中率失败（沿用假设值）：{type(_exc).__name__}: {_exc}")
+        # ⚠ 2026-12-11 根因修复（公式自我抵消）：实测命中率必须走 `measured_hit_rate`，
+        #   不能再当 `hit_rate_history` 传 —— 后者会被用于反推 miss_cost，
+        #   同一变量在 effective 里抵消掉，传 0.35/0.71/0.90 都得到 e2e=1.040。
         budget_est = _budget.estimate_effective_seconds(
-            cpu, cached, total_imgs, hit_rate_history=_hr_measured
+            cpu, cached, total_imgs, measured_hit_rate=_hr_measured
         )
         budget_est["hit_rate_measured"] = _hr_measured
         budget_est["cached"] = cached

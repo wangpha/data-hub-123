@@ -188,6 +188,7 @@ def estimate_effective_seconds(
     unknown_e2e: float | None = None,
     hit_rate_history: float | None = None,
     hit_cost: float | None = None,
+    measured_hit_rate: float | None = None,
 ) -> dict:
     """估算本片「有效秒/次」和命中率。
 
@@ -229,7 +230,22 @@ def estimate_effective_seconds(
     #   不能当作「真实缓存命中率」对外展示。
     #   真实命中率由分片 [OCR] 行的 ocrCacheHit / ocrCacheMiss 上报。
     raw_rate = (cached / total) if total > 0 else 0.0
-    hit_rate = min(1.0, min(raw_rate, hist))
+    # ⚠ 2026-12-11 根因修复（「预算公式自我抵消」，run 48790975642 实测）：
+    #   原来调用方把**本轮实测命中率**当 `hit_rate_history` 传进来，而同一变量
+    #   既用于反推 miss_cost、又用于加权 effective：
+    #       miss_cost = (e2e - h×hcost)/(1-h)
+    #       effective = miss_cost×(1-h) + hcost×h  →  = e2e   （h 完全抵消）
+    #   实测：h=0.35/0.50/0.71/0.90 全部得 effective=1.0400，容量恒按 e2e 算
+    #   → 3045 图判 49 分钟 → 每片只取 51 帖 → 截断 → merge 无图可补 → 整档 failure。
+    #
+    #   修法：**miss_cost 只由历史常量反推**（E2E 表就是在那个命中率下测的），
+    #   本轮实测命中率单独走 `measured_hit_rate`，只用于加权。
+    #   这样 e2e=1.04、hist=0.35、实测 71% → effective=0.467（实测中位 0.304），
+    #   与「实测每图成本」同一量级，不再高估 3.4 倍。
+    if measured_hit_rate is None:
+        hit_rate = min(1.0, min(raw_rate, hist))
+    else:
+        hit_rate = min(1.0, max(0.0, float(measured_hit_rate)))
 
     e2e, cpu_hit, matched = _resolve_e2e(cpu_model, e2e_table, unknown_e2e)
     denom = max(1e-6, 1.0 - hist)

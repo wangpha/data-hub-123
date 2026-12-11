@@ -67,10 +67,11 @@ def _load_budget():
 
 
 def test_formula_self_cancels_when_pool_is_large():
-    """文档化缺陷：raw_rate >= hist 时 effective 恒等于 e2e。
+    """锁住**旧路径**的已知行为：把同一变量既用于反推又用于加权时 effective 恒等于 e2e。
 
-    这不是「希望它如此」，而是**锁住当前已知行为**，防止有人误以为
-    命中率参数在起作用。真正的修法是用实测值（见下面三个测试）。
+    2026-12-11 已修：调用方改用 `measured_hit_rate` 传实测命中率，
+    miss_cost 只由历史常量反推（见下一个测试）。此用例保留，防止有人
+    再把实测命中率塞回 `hit_rate_history`（那会让 3045 图判 49 分钟 → 截断）。
     """
     b = _load_budget()
     cpu = "AMD EPYC 7763"
@@ -79,9 +80,36 @@ def test_formula_self_cancels_when_pool_is_large():
         r = b.estimate_effective_seconds(cpu, 999_999, 1000, hit_rate_history=hist)
         assert abs(r["effective"] - e2e) < 0.002, (
             f"hist={hist} 时 effective={r['effective']} 应恒等于 e2e={e2e}"
-            f"（公式自我抵消，命中率参数无效）—— 若此断言失败，说明公式被改过，"
-            f"必须重新评估容量估算是否可靠"
+            f"（同一变量在两处抵消）—— 这条路径只能用于保守兜底，"
+            f"实测命中率必须走 measured_hit_rate"
         )
+
+
+def test_measured_hit_rate_breaks_self_cancel():
+    """实测命中率走 `measured_hit_rate` 时，effective 必须真的随命中率下降。
+
+    E2E 表（1.04 秒）是在历史命中率 0.35 下测的，所以 miss_cost 反推固定为
+    (1.04 - 0.35×0.005)/0.65 ≈ 1.597。实测命中率 71% 时应得
+        1.597×0.29 + 0.005×0.71 ≈ 0.467 秒/图
+    与今天 26 片实测中位 0.304 秒/图同一量级；旧公式给 1.040（高估 3.4 倍）。
+    """
+    b = _load_budget()
+    cpu = "AMD EPYC 7763"
+    r71 = b.estimate_effective_seconds(
+        cpu, 999_999, 3045, measured_hit_rate=0.71
+    )
+    assert 0.40 < r71["effective"] < 0.55, (
+        f"实测命中率 71% 时 effective 应约 0.467 秒/图，实际 {r71['effective']}"
+    )
+    r0 = b.estimate_effective_seconds(cpu, 0, 3045, measured_hit_rate=0.0)
+    assert r0["effective"] > 1.5, "冷缓存时 effective 应回到 miss_cost 量级"
+    assert r71["effective"] < r0["effective"] * 0.5, "命中率必须真的降低有效成本"
+    # 容量口径：3045 图 × 0.467 = 23.7 分钟 < 25 分钟 timeout → 不再截断
+    cap71 = int(1500.0 / r71["effective"])
+    assert cap71 > 3045, (
+        f"71% 命中率下分片容量 {cap71} 图必须大于实测最大分片 3045 图"
+        f"（否则又会截断 → merge 无图可补 → 整档 failure）"
+    )
 
 
 def test_shard_reports_measured_effective_seconds():
