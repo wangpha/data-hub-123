@@ -76,6 +76,13 @@ def test_loaded_from_repo_not_workspace_copy():
         ("404 Not Found", False, "404 永久错误 —— 不能重试"),
         ("403 Forbidden", False, "403 永久错误"),
         ("源站限流 HTTP 429", False, "限流不重试（会加剧）"),
+        # ⚠ 2026-12-12（run 48873184845 实测：这张图源站回 503，却一次重试机会都没有）：
+        #   图片 URL 带 32 位十六进制哈希 / 时间戳，aocai 346 期实测 2.0% 的 URL 路径里
+        #   恰好含「401/403/404/410」字样 → 整段报错文本里找状态码会把它判成永久错误。
+        ("503 Server Error: Service Unavailable for url: https://api.mnvtp.com/IMService/forumimg/v27-b0fd086c1f403a2a8379b397e66675c4.jpg",
+         True, "URL 哈希含 403 的 503 —— 必须按 503 判可重试"),
+        ("下载超过 60 秒仍未完成（服务端滴流）: https://x/pic/1797006664104.jpg",
+         True, "URL 时间戳含 410 的滴流超时"),
         ("", False, "空错误"),
     ],
 )
