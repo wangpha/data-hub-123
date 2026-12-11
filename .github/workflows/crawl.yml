@@ -475,12 +475,20 @@ jobs:
             #   不带 -L 会拿到重定向体（JSON 里没有 workflow_runs）→ 误判「无并发」。
             #   本 run 的 GITHUB_REPOSITORY 是当前名，正常不会触发；
             #   但兜底一次成本为零，避免下次改名时重演闹钟那种静默失效。
-            for _rid in $(curl -sS -L --max-time 30 \
+            #
+            # ⚠ 2026-12-11 根因修复（run 48760745314 实测：18:08 兜底 schedule run
+            #   与 18:00 闹钟 run 并发 → 两轮同时打源站 → 兜底轮 150 张回复图
+            #   `<empty>` → 防线2「能下到却没下 150」→ 整轮 failure）：
+            #   这里记录每个在跑 run 的启动时刻，供下面判断它是不是「本档已经跑着的那个」。
+            _RUN_STARTS=""
+            for _row in $(curl -sS -L --max-time 30 \
                   -H "Authorization: Bearer $GH_TOKEN" \
                   -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$REPO_SLUG/actions/workflows/crawl.yml/runs?status=in_progress&per_page=20" \
                   2>/dev/null \
-                | python3 -c "import sys,json;d=json.load(sys.stdin);print(chr(10).join(str(r.get('id')) for r in (d.get('workflow_runs') or []) if str(r.get('id'))!='$SELF_RUN'))" 2>/dev/null || true); do
+                | python3 -c "import sys,json;d=json.load(sys.stdin);print(chr(10).join(str(r.get('id'))+'|'+str(r.get('created_at')) for r in (d.get('workflow_runs') or []) if str(r.get('id'))!='$SELF_RUN'))" 2>/dev/null || true); do
+              _rid=${_row%%|*}
+              _created=${_row#*|}
               # 这个 run 里有没有未完成的 job？（JobC 已于 2026-11-26 移除，无需排除）
               _ACT=$(curl -sS -L --max-time 30 \
                   -H "Authorization: Bearer $GH_TOKEN" \
@@ -488,9 +496,13 @@ jobs:
                   "https://api.github.com/repos/$REPO_SLUG/actions/runs/$_rid/jobs?per_page=100" \
                   2>/dev/null \
                 | python3 -c "import sys,json;d=json.load(sys.stdin);js=d.get('jobs') or [];print(sum(1 for j in js if j.get('status')!='completed'))" 2>/dev/null || echo "0")
-              echo "  run $_rid: 未完成 job 数 = ${_ACT:-0}"
+              echo "  run $_rid: 未完成 job 数 = ${_ACT:-0}（启动 $_created）"
               if [ "${_ACT:-0}" -gt 0 ] 2>/dev/null; then
                 RUNNING=$((RUNNING + 1))
+                _re=$(date -d "$_created" +%s 2>/dev/null || echo 0)
+                if [ "${_re:-0}" -gt 0 ]; then
+                  _RUN_STARTS="$_RUN_STARTS $_re"
+                fi
               fi
             done
             echo "在跑的 run 数（除自己）= ${RUNNING}"
@@ -516,14 +528,34 @@ jobs:
               _sm=$(( 10#$_sh2 * 60 + 10#$_sm2b ))
               if [ "$_NOW_M_TMP" -ge "$_sm" ] && [ "$_NOW_M_TMP" -le $((_sm + 29)) ]; then
                 _IN_SLOT_WINDOW=1
+                _MATCHED_SM=$_sm
                 break
               fi
             done
             if [ "$RUNNING" = "-1" ]; then
               echo "⚠ 查不到在跑 run（API 失败），按无并发继续"
             elif [ "$RUNNING" -gt 0 ]; then
-              if [ "$_IN_SLOT_WINDOW" = "1" ]; then
-                echo "⚠ 有 $RUNNING 个 run 在跑，但当前正命中五档窗口 → **仍然放行**（档位不可跳过，重复跑的代价远小于丢一档数据）"
+              # ⚠ 2026-12-11 根因修复：区分「本档已经在跑」和「上一档/手动 run 还没跑完」。
+              #   前者必须跳过（否则两轮同时打源站，实测 150 张回复图 `<empty>`）；
+              #   后者必须放行（2026-11-27 实测：17:59 的 run 还没跑完，18:00 档被跳过 → 整档无数据）。
+              #   判据是事实：在跑 run 的启动时刻是否 ≥ 本档开始时刻（容差 30 秒）。
+              _SAME_SLOT=0
+              if [ "$_IN_SLOT_WINDOW" = "1" ] && [ -n "${_MATCHED_SM:-}" ]; then
+                _slot_epoch=$(( $(date +%s) - (_NOW_M_TMP - _MATCHED_SM) * 60 ))
+                for _rs in $_RUN_STARTS; do
+                  if [ "$_rs" -ge $(( _slot_epoch - 30 )) ]; then
+                    _SAME_SLOT=1
+                    break
+                  fi
+                done
+              fi
+              if [ "$_IN_SLOT_WINDOW" = "1" ] && [ "$_SAME_SLOT" = "0" ]; then
+                echo "⚠ 有 $RUNNING 个 run 在跑，但都早于本档开始 → **仍然放行**（档位不可跳过）"
+              elif [ "$_IN_SLOT_WINDOW" = "1" ]; then
+                echo "⏭ 本档已有 run 在跑（启动时间 ≥ 档位开始）→ 跳过本轮，避免两轮同时采集打爆源站"
+                echo "should_run=0" >> "$GITHUB_OUTPUT"
+                echo "slot=same-slot-running" >> "$GITHUB_OUTPUT"
+                exit 0
               else
                 echo "⏭ 已有 $RUNNING 个 run 在跑 → 跳过本轮（非档位窗口，避免重复跑 + push 冲突）"
                 echo "should_run=0" >> "$GITHUB_OUTPUT"
