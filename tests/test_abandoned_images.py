@@ -110,16 +110,22 @@ def _patch_probe(monkeypatch, kind="recoverable"):
     )
 
 
-def test_abandoned_images_fail_when_source_still_has_them(monkeypatch):
-    """分片记 abandoned + probe 说 200 → 图在源站却没下到 → 不通过，不降级、不交接。"""
+def test_abandoned_images_go_to_next_slot(monkeypatch):
+    """分片记 abandoned + probe 说 200 → 图在源站、原因是源站瞬时故障 → 交下一档。
+
+    用户 2026-12-12 裁决：源站偶发波动没下到的图不用管，交下一档；最后一档判不通过。
+    详见 test_image_gap_is_not_handed_off.py。
+    """
     _patch_probe(monkeypatch)
     posts = [_post(5001, [_img(f"https://x/{i}.png", "abandoned: hard cap reached")
                           for i in range(3)])]
     scan = {"unionMeta": {"5001": {"imgTotal": 3}}}
     r = rec.reconcile_images(posts, scan, require_files=None, probe_bad_images=True)
-    assert r["passed"] is False, r
-    assert r["retryableImages"] == 3, "源站还有的图没下到，就是「能下到却没下」"
-    assert r["unavailableImages"] == 0, "不得再降级成源站不可用放行"
+    assert r["passed"] is True, r
+    assert r["transientImages"] == 3, "源站瞬时故障 → 归入交下一档"
+    assert r["retryableImages"] == 0
+    r_final = rec.reconcile_images(posts, scan, require_files=None, probe_bad_images=True, final_slot=True)
+    assert r_final["passed"] is False, "最后一档没有下一档，必须判不通过"
 
 
 def test_real_missing_images_still_fail(monkeypatch):

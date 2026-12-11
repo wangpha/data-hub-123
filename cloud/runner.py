@@ -1559,6 +1559,9 @@ def do_plan(args) -> int:
         _save_user_shard(state_dir, source, user_to_shard, period, shard_n)
         plan["shards"] = user_groups
         plan["userToShard"] = user_to_shard
+        # 2026-12-12：档位写进 plan，供 merge 判断「是不是当天最后一档」
+        # （最后一档没有下一档，源站波动遗留的图不能再交出去）。
+        plan["slot"] = str(getattr(args, "slot", "") or "")[:5]
 
         # ---- 第 1 道：分片分配不重不漏（帖子维度，保留原有校验）----
         flat = [a for g in groups for a in g]
@@ -5267,14 +5270,19 @@ def do_merge_summary(args) -> int:
 
     log("[防线2] ===== 图片独立对账（R12 绝不漏图）=====")
     try:
+        # 2026-12-12（用户裁决）：源站偶发波动没下到的图交下一档补，但最后一档没有下一档。
+        #   档位来自 plan（闸门给的 slot）；最后一档 = HUB_SLOTS 的最后一个。
+        _slot_now = str(plan.get("slot") or "")[:5]
+        _slots_all = (os.environ.get("HUB_SLOTS") or "").split()
+        _is_final_slot = bool(_slot_now) and bool(_slots_all) and _slot_now == _slots_all[-1]
         _image_check = _reconcile.reconcile_images(
             merged, _scan or {},
             require_files=None,      # merge 手上没有图片文件，只做声明口径核对
             probe_bad_images=True,   # 坏图 URL 求证（只读 HEAD 请求）
             log=log,
+            final_slot=_is_final_slot,
         )
-        # 2026-12-12：「源站取不到」「无法确认」现在也判不通过，必须一起打出来 ——
-        #   run 48882497820 的教训：行里三个数全是 0 却写「不通过」，无从查起。
+        # 每一类都打出来 —— run 48882497820 的教训：行里数字全是 0 却写「不通过」，无从查起。
         log(
             f"[防线2] 图片对账：声明 {_image_check.get('declaredTotal', 0)} 张 / 实际 "
             f"{_image_check.get('actualTotal', 0)} 张 / 不符帖子 "
@@ -5282,9 +5290,30 @@ def do_merge_summary(args) -> int:
             f"{_image_check.get('retryableImages', 0)} / 源站404或空 "
             f"{_image_check.get('unrecoverableImages', 0)} / 源站取不到 "
             f"{_image_check.get('unavailableImages', 0)} / 无法确认 "
-            f"{_image_check.get('unknownImages', 0)}  ← "
+            f"{_image_check.get('unknownImages', 0)} / 源站波动交下一档 "
+            f"{_image_check.get('transientImages', 0)}  ← "
             f"{'通过' if _image_check.get('passed') else '不通过'}"
         )
+        _tr = int(_image_check.get("transientImages") or 0)
+        if _tr:
+            # 如实上报：交出去的是哪些图、什么原因（下一档本来就会全量重新下载没下到的图）
+            _tr_urls = {str(x.get("url") or "") for x in (_image_check.get("transient") or [])}
+            _tr_posts = sorted(
+                {
+                    int(p_.get("articleId") or 0)
+                    for p_ in merged
+                    if any(u in json.dumps(p_.get("images") or [], ensure_ascii=False)
+                           or any(u in json.dumps(r_.get("images") or [], ensure_ascii=False)
+                                  for r_ in (p_.get("replies") or []))
+                           for u in _tr_urls)
+                }
+            ) if _tr_urls else []
+            _tr_why = sorted({str(x.get("shardError") or "")[:40] for x in (_image_check.get("transient") or [])})
+            log(
+                f"[防线2] 📌 {_tr} 张图因**源站瞬时故障**没下到（{_tr_why}），涉及帖 {_tr_posts[:10]} → "
+                + ("本档是当天最后一档，没有下一档可交 → 判不通过" if _is_final_slot
+                   else "交下一档补（下一档会重新下载；不写台账、merge 不接手）")
+            )
         # ⚠ 2026-11-25：把「不判失败」的几类也如实打出来，避免看起来像静默放过
         _np = int(_image_check.get("noDetailPostsCount") or 0)
         _dp = int(_image_check.get("deletedPostsCount") or 0)

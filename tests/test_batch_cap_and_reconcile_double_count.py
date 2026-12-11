@@ -106,7 +106,7 @@ def test_batch_cap_per_image_budget_is_enough():
         )
 
 
-def test_defense2_does_not_double_count_retryable():
+def test_defense2_does_not_double_count_retryable(monkeypatch):
     """防线2 有 probe 时 retryable_total 必须从 0 重算。
 
     实测 run 48146356012：真实漏图 5 张，逐帖累加 5 + probe 又加 4 = 9。
@@ -116,13 +116,31 @@ def test_defense2_does_not_double_count_retryable():
         pytest.skip("找不到 cloud/_reconcile.py")
     src = path.read_text(encoding="utf-8")
 
-    # probe 循环前必须有清零
-    idx_reset = src.find("retryable_total = 0\n        for info in probe.values():")
-    assert idx_reset != -1, (
+    # probe 循环前必须有清零（2026-12-12 循环改成同时取分片记录的错误原因，写法跟着变）
+    import re
+
+    assert re.search(r"retryable_total = 0\s*\n\s*for _u, _info in probe\.items\(\):", src), (
         "probe 循环前必须 `retryable_total = 0` —— "
         "收集阶段已逐帖累加过（按记录数），probe 又按唯一 URL 加一遍，"
         "同一张图被计两次。实测 5 张漏图被报成 9 张。"
     )
+    # 行为上的锁：3 帖各 1 张坏图（收集阶段逐帖累加 3），求证判 2 张我方漏图 + 1 张源站已删
+    # → retryable 必须是 2，不能是 3 + 2 = 5。
+    from cloud import _reconcile as rec
+
+    kinds = {"https://x/1.png": "recoverable", "https://x/2.png": "recoverable", "https://x/3.png": "absent"}
+    posts = [
+        {"articleId": i, "text": "正文", "replies": [],
+         "images": [{"url": f"https://x/{i}.png", "downloadStatus": "error"}]}
+        for i in (1, 2, 3)
+    ]
+    monkeypatch.setattr(
+        rec, "probe_image_urls",
+        lambda urls, log=None, **kw: {u: {"kind": kinds[u]} for u in urls},
+    )
+    r = rec.reconcile_images(posts, {"unionMeta": {}}, require_files=None, probe_bad_images=True)
+    assert r["retryableImages"] == 2, f"retryable 被重复计数：{r['retryableImages']}（应为 2）"
+    assert r["unrecoverableImages"] == 1
 
 
 def test_drip_timeout_must_be_retryable():

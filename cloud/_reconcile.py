@@ -9,6 +9,7 @@ import concurrent.futures
 import ipaddress
 import json
 import os
+import re
 import socket
 import time
 from pathlib import Path
@@ -1350,21 +1351,52 @@ def _is_deleted_post(post: dict) -> bool:
     return any(m in text for m in DELETED_MARKERS)
 
 
+#: 分片记录的下载失败原因里，「源站侧瞬时故障」的标记。
+#: 与下载器 `core/scraper.py::_transient_image_error` 同一套语义（先摘掉 URL 再匹配 ——
+#: 图片地址的哈希里可能恰好含 403/404 这类数字）。
+_TRANSIENT_TOKENS = (
+    "timeout", "timed out", "connection", "reset", "aborted",
+    "abandoned", "hard cap", "滴流", "仍未完成",
+    "源站限流", "ratelimited", "rate_limited", "429",
+    "500", "502", "503", "504",
+    "520", "521", "522", "523", "524", "525", "526", "527", "530",
+    "temporar", "10054", "10060", "远程",
+)
+
+
+def shard_error_is_transient(error: str) -> bool:
+    """分片记录的失败原因是不是「源站侧瞬时故障」。
+
+    实测（2026-12-12）：aocai 图床 api.mnvtp.com 的过载保护返回 503 + Retry-After: 10，
+    三个分片同时大批量下载（合计约 36 并发）时会撞上，每档 0~19 张，占下载量 0~1.4%；
+    12 并发以下 3300 次零 503。这是源站的正常波动，不是我方缺陷。
+    """
+    text = re.sub(r"https?://\S+", "<url>", str(error or "")).lower()
+    return any(tok in text for tok in _TRANSIENT_TOKENS)
+
+
 def reconcile_images(
     posts: list[dict],
     scan: dict,
     require_files: Path | None = None,
     probe_bad_images: bool = True,
     log: Callable[[str], None] | None = None,
+    final_slot: bool = False,
 ) -> dict:
     """每帖：正文图片数 vs 列表 `imgTotal`；并核对下载状态。
 
     - `imgTotal` 是源站列表行里的**正文图**总数（实测字段名确定，2026-11-16）；
     - 回复图不参与 `imgTotal`，单独按 `commentImageCount`/回复内 images 统计并报告；
-    - `downloadStatus` 非 exists/downloaded 的，**逐张向源站求证**后分类：
-        · 源站物理不可救（404/410/200 但 0 字节）→ 记入 `unrecoverable` 清单，不判失败（文档防线2 第4道）
-        · 能下到 / 超时 / 5xx → `retryable`，**判失败**（图没下到，本档产物不完整；
-          原因回分片侧查 —— 不放宽、不写台账交下一档）
+    - `downloadStatus` 非 exists/downloaded 的，**逐张向源站求证**后分三类：
+        · 源站已无此图（404/410/200 但 0 字节）、corrupt → 记清单，不算缺失
+        · **源站瞬时故障**（分片记录的是 5xx/52x/超时/限流，或求证时源站取不到）
+          → 不是我方缺陷。`final_slot=False` 时交下一档补（下一档本来就会全量重新
+          下载没下到的图，run 48873184845 遗留的 3 张在下一轮全部补上，已实证）；
+          `final_slot=True`（最后一档，没有下一档）→ **判失败**
+        · **我方原因**（分片没记录源站故障，图却在源站）或无法确认 → **判失败**
+
+    `final_slot`：本档是不是当天的最后一档。最后一档没有「下一档」，源站波动遗留的图
+    必须由分片收尾补下救回，救不回就如实判不通过。
     """
     say = log or (lambda message: None)
     union_meta = scan.get("unionMeta") or {}
@@ -1407,11 +1439,16 @@ def reconcile_images(
     unrecoverable_total = 0
     unavailable_total = 0
     unknown_total = 0
+    # 源站瞬时故障没下到的图（交下一档 / 最后一档判失败）。
+    transient_total = 0
     # 源站限流（HTTP 429）单独计数（如实上报）。
     rate_limited_total = 0
     missing_file_total = 0
     no_declared = 0
     bad_urls: list[str] = []
+    #: 分片下载时记录的真实错误：{url: "503 Server Error: …"}，用来区分
+    #: 「源站瞬时故障」与「我方没下」。
+    shard_errors: dict[str, str] = {}
     #: 2026-12-04：被判定为「源站限流」的 URL 集合（用于按 URL 去重后报数）。
     url_is_rate_limited: set[str] = set()
     # 图片文件是否存在**只能**在有图片的目录里检查。
@@ -1469,6 +1506,7 @@ def reconcile_images(
                 bad_urls.append(url)
                 _derr = str(img.get("downloadError") or img.get("error") or "")
                 if _derr:
+                    shard_errors[url] = _derr
                     # 2026-12-04：限流图在收集时就地计数。
                     #   不能依赖 rows[].badUrls —— 它被截断成 [:5]，50 张只能数到 5。
                     #   （这个截断也让原 retryable_total 在非 probe 分支最多数到每帖 5 张，
@@ -1522,6 +1560,7 @@ def reconcile_images(
                 bad_urls.append(_u)
                 _derr2 = str(_img.get("downloadError") or _img.get("error") or "")
                 if _derr2:
+                    shard_errors[_u] = _derr2
                     if ("源站限流" in _derr2) or ("ratelimited" in _derr2.lower()) or ("rate_limited" in _derr2.lower()):
                         rate_limited_total += 1
                         url_is_rate_limited.add(_u)
@@ -1655,26 +1694,33 @@ def reconcile_images(
         uniq = list(dict.fromkeys(bad_urls))
         say(f"[防线2] 有 {len(uniq)} 张图下载状态异常，逐张向源站求证…")
         probe = probe_image_urls(uniq, log=log)
-        # ⚠ 2026-12-12 根因修复（用户规则：不许放宽阈值、不许把没完成的交给下一档）：
-        #   原来这里有两处放宽 —— ① 分片把失败原因记成「源站瞬时故障」（5xx/52x/超时/
-        #   abandoned）的 recoverable 图，降级成 unavailable 不阻塞；② 容忍 ≤2 张
-        #   「能下到却没下」。再由 merge 把这些帖写进跨档台账交下一档。
-        #   实测 run 48873184845：aocai 3 张图就是分片遇源站 503 没下到，被放行后交给下一档的。
-        #   现在只认源站求证的事实：图在 = 没下到 → 本档不通过；源站此刻取不到 = 同样没下到
-        #   → 本档不通过。只有源站确认已无此图（absent）才不判失败。原因回分片侧去查。
+        # ⚠ 2026-12-12（用户裁决）：没下到的图按「原因是谁的」分三类，不能一刀切。
+        #   实测 aocai 图床的过载保护会偶发返回 503（run 48873184845：19 张，三片同时中；
+        #   12-11 18:00 档：5 张），这是源站的正常波动。用户原话：「如果只是偶尔一两张
+        #   正常波动就不用管，交给下一档，但是要确保最后的数据的完整性」。
+        #   · 分片记录的是**源站瞬时故障** → 交下一档（下一档本来就会全量重新下载没下到
+        #     的图，不需要台账；run 48873184845 遗留的 3 张在下一轮全部补上，已实证）。
+        #     最后一档没有下一档 → 判失败。
+        #   · 分片**没有**记录源站故障（我方没下 / 状态异常）而图在源站 → 我方缺陷，判失败。
+        #   · 求证时源站取不到且分片也没记录源站故障 → 无法确认，判失败（不放过）。
         # 限流数 = 收集阶段按 URL 去重后的集合大小（如实上报用）。
         rate_limited_total = len(url_is_rate_limited)
         retryable_total = 0
-        for info in probe.values():
-            kind = info.get("kind")
-            if kind == "recoverable":
-                retryable_total += 1          # 图在源站却没下到 → 硬失败
-            elif kind == "absent":
-                unrecoverable_total += 1      # 源站物理不可救 → 记清单
+        for _u, _info in probe.items():
+            kind = _info.get("kind")
+            _err = shard_errors.get(_u) or ""
+            if kind == "absent":
+                unrecoverable_total += 1      # 源站已无此图 → 记清单，不算缺失
+            elif kind == "recoverable" and not shard_error_is_transient(_err):
+                retryable_total += 1          # 图在源站、分片却没记源站故障 → 我方缺陷
+            elif shard_error_is_transient(_err):
+                _info["kind"] = "transient"   # 源站瞬时故障 → 交下一档 / 最后一档判失败
+                _info["shardError"] = _err[:80]
+                transient_total += 1
             elif kind == "unavailable":
-                unavailable_total += 1        # 源站 5xx/429 → 同样没下到 → 硬失败
+                unavailable_total += 1        # 源站 5xx，但分片没记源站故障 → 判失败
             else:
-                unknown_total += 1            # 超时/连接错误/重定向被拒 → 硬失败
+                unknown_total += 1            # 无法确认 → 判失败
     else:
         # 没有向源站求证 → 无从确认是不是源站已删，一律按「没下到」计。
         rate_limited_total = len(url_is_rate_limited)
@@ -1685,6 +1731,7 @@ def reconcile_images(
     unavailable = [{"url": u, **i} for u, i in probe.items() if i.get("kind") == "unavailable"]
     unknown = [{"url": u, **i} for u, i in probe.items() if i.get("kind") == "unknown"]
     recoverable = [{"url": u, **i} for u, i in probe.items() if i.get("kind") == "recoverable"]
+    transient = [{"url": u, **i} for u, i in probe.items() if i.get("kind") == "transient"]
     return {
         "postsChecked": len(rows),
         "declaredTotal": sum(r["declared"] for r in rows),
@@ -1704,32 +1751,33 @@ def reconcile_images(
         "placeholderPostsCount": len(placeholder_posts),
         "mismatchPostList": mismatch_posts[:30],
         "mismatchPostListCount": len(mismatch_posts),
-        "notDownloadedImages": retryable_total + unrecoverable_total + unavailable_total + unknown_total,
+        "notDownloadedImages": retryable_total + unrecoverable_total + unavailable_total + unknown_total + transient_total,
         "retryableImages": retryable_total,
         "rateLimitedImages": rate_limited_total,
         "unrecoverableImages": unrecoverable_total,
         "unavailableImages": unavailable_total,
         "unknownImages": unknown_total,
+        "transientImages": transient_total,
         "unrecoverable": unrecoverable[:30],
         "unavailable": unavailable[:30],
         "unknown": unknown[:30],
         "recoverable": recoverable[:30],
+        "transient": transient[:30],
         "missingFiles": missing_file_total,
         "noDeclaredPosts": no_declared,
         "filesChecked": files_checkable,
         "probed": bool(probe),
         "problems": problems[:30],
-        # 判失败：文件缺失 / 声明数不符 / 任何一张没下到的图（recoverable、unavailable、
-        # unknown 都算）。只有源站确认已无此图（absent、corrupt）不算失败。
-        #
-        # ⚠ 2026-12-12：原来容忍 ≤2 张「能下到却没下」、且把源站 5xx/超时记为不阻塞，
-        #   再靠跨档台账交下一轮补 —— 用户明确禁止（放宽阈值 + 把问题往后排）。
+        # 判失败：文件缺失 / 声明数不符 / 我方原因没下到的图（retryable）/ 无法确认
+        # （unavailable、unknown）。源站确认已无此图（absent、corrupt）不算失败；
+        # 源站瞬时故障（transient）非最后一档交下一档、最后一档判失败。
         "passed": (
             mismatch_total == 0
             and missing_file_total == 0
             and retryable_total == 0
             and unavailable_total == 0
             and unknown_total == 0
+            and (not final_slot or transient_total == 0)
         ),
     }
 

@@ -1,29 +1,29 @@
-"""锁住「图片没下到就是本档不通过，不放宽、不交给下一档」。
+"""锁住「图片没下到时，按原因是谁的来处置」（用户 2026-12-12 裁决）。
 
-## 用户 2026-12-12 的流程
+## 用户原话
 
-分片负责下载；merge 只整合。不能把没完成的任务交给别的；失败就查原因、解决原因。
+「既然他 503 就查为什么 503 …… 查清楚再动手修复；如果只是偶尔一两张、正常波动就不用管，
+交给下一档，但是要确保最后的数据的完整性！」
 
-## 此前的实际行为（有日志实证）
+## 查清的事实（2026-12-12）
 
-run 48873184845（2026-12-12 04:51 全量干跑）aocai：
-- 分片 aocai#0 下载时撞上图床 api.mnvtp.com 返回 503，3 轮重试后仍有 3 张没下到；
-- merge 防线2 向源站求证：这 3 张图回 302（跳到阿里云 OSS 签名直链），
-  `probe_image_urls` 用 allow_redirects=False，把 302 记成 `unknown`（不阻塞）；
-- 防线2 打印「能下到却没下 0 ← 通过」，3 帖写进跨档待补台账「待下档继续」；
-- 整档标 success。直连源站实证：3 张图都在（302 → 200 image/jpeg）。
+- 503 只出现在 aocai 图床 api.mnvtp.com：nginx 返回 503 + Retry-After: 10，是**过载保护**。
+- runner 上实测：并发 36 时 0.44%（4/900，挤在 0.2 秒内），并发 12 及以下 3300 次为 0。
+- 实际采集每档 0~19 张，占 aocai 下载量 0~1.4%；dahkg / tuku 图床从未出现。
+- 「交给下一档」真实有效：run 48873184845 遗留的 3 张 503 图，下一轮产物里全部 downloaded。
+  下一档本来就会全量重新下载没下到的图，不需要台账。
 
-同一处还有两道放宽（都是把失败往后排）：
-- 分片把失败原因记成「源站瞬时故障」的图，求证为 recoverable 也降级成 unavailable 不阻塞；
-- 容忍 ≤2 张「能下到却没下」。
+## 规则（三类）
 
-## 现在的规则
-
-没下到的图，只有「源站确认已无此图」（404/403/410/空文件、corrupt）才不判失败。
-图在源站 / 源站此刻 5xx / 求证超时或连接错误 —— 一律本档不通过。
+| 没下到的图，原因是谁的 | 非最后一档 | 最后一档 |
+|---|---|---|
+| 源站确认已删（404/410/空文件）、corrupt | 不算缺失 | 不算缺失 |
+| 源站瞬时故障（分片记录的是 5xx/52x/超时/限流，或求证时源站取不到） | 交下一档，不判不通过 | 判不通过 |
+| 我方原因（分片没记录源站故障，图却在源站）或无法确认 | 判不通过 | 判不通过 |
 """
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -74,7 +74,7 @@ OSS = "https://bucket.oss-cn-beijing.aliyuncs.com/pic/im-delivery-v1/a.jpg?x-oss
 
 
 def test_probe_follows_redirect_to_real_image(monkeypatch):
-    """图床 302 → OSS 200：图在源站，必须判 recoverable（能下到却没下）。"""
+    """图床 302 → OSS 200：图在源站。求证必须跟到跳转目标，不能把 302 记成「无法确认」。"""
     calls = _install(monkeypatch, lambda u: _Resp(302, location=OSS) if u == IMG else _Resp(206, b"x" * 4096))
     r = rec.probe_image_urls([IMG], attempts=1)
     assert r[IMG]["kind"] == "recoverable", r
@@ -111,15 +111,13 @@ def test_probe_stops_on_redirect_loop(monkeypatch):
 
 def test_probe_source_gone_is_absent(monkeypatch):
     _install(monkeypatch, lambda u: _Resp(404))
-    r = rec.probe_image_urls([IMG], attempts=1)
-    assert r[IMG]["kind"] == "absent"
+    assert rec.probe_image_urls([IMG], attempts=1)[IMG]["kind"] == "absent"
 
 
 def test_probe_source_5xx_is_unavailable(monkeypatch):
     monkeypatch.setattr("time.sleep", lambda s: None)
     _install(monkeypatch, lambda u: _Resp(503))
-    r = rec.probe_image_urls([IMG], attempts=3)
-    assert r[IMG]["kind"] == "unavailable"
+    assert rec.probe_image_urls([IMG], attempts=3)[IMG]["kind"] == "unavailable"
 
 
 # ---------------------------------------------------------------- 求证：域名白名单必须覆盖真实图床
@@ -132,10 +130,7 @@ def test_probe_source_5xx_is_unavailable(monkeypatch):
     "amo.jlidesign.com",                       # tuku 备用
 ])
 def test_probe_whitelist_covers_every_real_image_host(host):
-    """白名单漏域名 = 这家源站的图永远「无法确认」= 本档误判不通过。
-
-    名单来自三源 346 期产物里实际出现过的全部图片域名（逐个统计过）。
-    """
+    """白名单漏域名 = 这家源站的图永远「无法确认」= 本档误判不通过。"""
     assert rec._probe_host_allowed(host) is True, f"{host} 必须允许求证"
 
 
@@ -153,7 +148,25 @@ def test_refused_probe_is_logged_with_reason(monkeypatch):
     assert any("拒绝求证（非源站域名：evil.example）" in s for s in said), said
 
 
-# ---------------------------------------------------------------- 防线2：只认事实
+# ---------------------------------------------------------------- 分片记录的原因：是不是源站瞬时故障
+@pytest.mark.parametrize("err,transient,why", [
+    ("503 Server Error: Service Unavailable for url: https://api.mnvtp.com/IMService/forumimg/v27-a.jpg", True, "图床过载保护"),
+    ("503 Server Error: Service Unavailable for url: https://api.mnvtp.com/IMService/forumimg/v27-b0fd086c1f403a2a8379b397e66675c4.jpg",
+     True, "地址哈希里含 403，不能当成状态码"),
+    ("HTTPSConnectionPool(host='api.mnvtp.com', port=443): Read timed out. (read timeout=70)", True, "超时"),
+    ("522 Server Error: <none> for url: https://x/1.png", True, "Cloudflare 522"),
+    ("abandoned: hard cap reached", True, "到硬上限被放弃"),
+    ("下载超过 60 秒仍未完成（服务端滴流）: https://x/pic/1797006664104.jpg", True, "滴流"),
+    ("源站限流 HTTP 429（已停止重试，避免加剧限流）: https://x/a.jpg", True, "限流是源站侧"),
+    ("404 Client Error: Not Found for url: https://x/a.jpg", False, "源站已删不是瞬时故障"),
+    ("403 Client Error: Forbidden for url: https://x/a.jpg", False, "永久错误"),
+    ("", False, "分片没记录原因 = 我方问题"),
+])
+def test_shard_error_is_transient(err, transient, why):
+    assert rec.shard_error_is_transient(err) is transient, why
+
+
+# ---------------------------------------------------------------- 防线2：三类处置
 def _post(aid, images):
     return {"articleId": aid, "text": "正文", "images": images, "replies": []}
 
@@ -172,55 +185,67 @@ def _patch_probe(monkeypatch, kind_by_url):
     )
 
 
-def test_one_recoverable_image_fails_the_slot(monkeypatch):
-    """一张图在源站却没下到 → 不通过（不再容忍 ≤2 张）。"""
-    _patch_probe(monkeypatch, lambda u: "recoverable")
-    posts = [_post(5001, [_img("https://x/1.png")])]
-    r = rec.reconcile_images(posts, {"unionMeta": {}}, require_files=None, probe_bad_images=True)
+def _check(monkeypatch, posts, kind, final_slot=False):
+    _patch_probe(monkeypatch, lambda u: kind)
+    return rec.reconcile_images(posts, {"unionMeta": {}}, require_files=None,
+                                probe_bad_images=True, final_slot=final_slot)
+
+
+SRC_503 = "503 Server Error: Service Unavailable for url: https://api.mnvtp.com/IMService/forumimg/v27-17b2184bdf3cc3e1a3d2a447cfdc134a.jpg"
+
+
+@pytest.mark.parametrize("probe_kind", ["recoverable", "unavailable", "unknown"])
+def test_source_transient_error_goes_to_next_slot(monkeypatch, probe_kind):
+    """分片记录的是源站瞬时故障：不管求证结果如何（除已删），都交下一档，不判不通过。"""
+    r = _check(monkeypatch, [_post(5001, [_img("https://x/1.png", SRC_503)])], probe_kind)
+    assert r["passed"] is True, r
+    assert r["transientImages"] == 1
+    assert r["retryableImages"] == 0 and r["unavailableImages"] == 0 and r["unknownImages"] == 0
+    assert r["transient"][0]["shardError"].startswith("503 Server Error")
+
+
+@pytest.mark.parametrize("probe_kind", ["recoverable", "unavailable", "unknown"])
+def test_source_transient_error_fails_on_final_slot(monkeypatch, probe_kind):
+    """最后一档没有下一档：源站波动遗留的图必须判不通过，不能悄悄放过去。"""
+    r = _check(monkeypatch, [_post(5002, [_img("https://x/1.png", SRC_503)])], probe_kind, final_slot=True)
+    assert r["passed"] is False, r
+    assert r["transientImages"] == 1
+
+
+def test_our_own_missing_image_fails(monkeypatch):
+    """分片没记录源站故障、图却在源站 → 我方缺陷 → 判不通过（一张都不容忍）。"""
+    r = _check(monkeypatch, [_post(5003, [_img("https://x/1.png")])], "recoverable")
     assert r["passed"] is False
     assert r["retryableImages"] == 1
 
 
-@pytest.mark.parametrize(
-    "shard_error",
-    [
-        "503 Server Error: Service Unavailable for url: https://api.mnvtp.com/x.jpg",
-        "522 Server Error: <none> for url: https://x/1.png",
-        "abandoned: hard cap reached",
-        "下载超过 60 秒仍未完成（服务端滴流）",
-        "源站限流 HTTP 429（已停止重试，避免加剧限流）",
-    ],
-)
-def test_shard_transient_error_does_not_excuse_missing_image(monkeypatch, shard_error):
-    """分片当时记的是源站瞬时故障，但图在源站 → 仍是没下到 → 不通过（不再降级放行）。"""
-    _patch_probe(monkeypatch, lambda u: "recoverable")
-    posts = [_post(5002, [_img("https://x/1.png", shard_error)])]
-    r = rec.reconcile_images(posts, {"unionMeta": {}}, require_files=None, probe_bad_images=True)
-    assert r["passed"] is False, r
+def test_permanent_error_but_image_exists_fails(monkeypatch):
+    """分片记的是 404，求证却图在 → 不是源站波动，判不通过。"""
+    r = _check(monkeypatch, [_post(5004, [_img("https://x/1.png", "404 Client Error: Not Found for url: https://x/1.png")])],
+               "recoverable")
+    assert r["passed"] is False
     assert r["retryableImages"] == 1
-    assert r["unavailableImages"] == 0
 
 
 @pytest.mark.parametrize("kind", ["unavailable", "unknown"])
-def test_unverifiable_missing_image_fails_the_slot(monkeypatch, kind):
-    """求证时源站 5xx / 超时：图同样没下到 → 不通过（不再「记清单不阻塞」交下一档）。"""
-    _patch_probe(monkeypatch, lambda u: kind)
-    posts = [_post(5003, [_img("https://x/1.png", "503 Server Error")])]
-    r = rec.reconcile_images(posts, {"unionMeta": {}}, require_files=None, probe_bad_images=True)
+def test_unverifiable_without_source_error_fails(monkeypatch, kind):
+    """求证时源站取不到 / 无法确认，而分片也没记录源站故障 → 不能放过。"""
+    r = _check(monkeypatch, [_post(5005, [_img("https://x/1.png")])], kind)
     assert r["passed"] is False, r
 
 
 def test_source_confirmed_gone_does_not_fail(monkeypatch):
-    _patch_probe(monkeypatch, lambda u: "absent")
-    posts = [_post(6001, [_img("https://x/gone.png", "404 Not Found")])]
-    r = rec.reconcile_images(posts, {"unionMeta": {}}, require_files=None, probe_bad_images=True)
-    assert r["passed"] is True
-    assert r["unrecoverableImages"] == 1
+    """源站确认已删（404）：不算缺失，哪一档都不判失败。"""
+    for final in (False, True):
+        r = _check(monkeypatch, [_post(6001, [_img("https://x/gone.png", "404 Client Error: Not Found for url: https://x/gone.png")])],
+                   "absent", final_slot=final)
+        assert r["passed"] is True
+        assert r["unrecoverableImages"] == 1
 
 
 def test_without_probe_bad_images_count_as_missing():
     """没有向源站求证 → 无从确认是不是源站已删，按没下到计（限流也不例外）。"""
-    posts = [_post(7001, [_img("https://x/1.png", "源站限流 HTTP 429（已停止重试，避免加剧限流）")])]
+    posts = [_post(7001, [_img("https://x/1.png", "源站限流 HTTP 429（已停止重试，避免加剧限流）: https://x/1.png")])]
     r = rec.reconcile_images(posts, {"unionMeta": {}}, require_files=None, probe_bad_images=False)
     assert r["passed"] is False, r
     assert r["retryableImages"] == 1
@@ -229,33 +254,35 @@ def test_without_probe_bad_images_count_as_missing():
 
 def test_reply_image_missing_fails_too():
     posts = [_post(8001, [{"url": "https://x/ok.png", "downloadStatus": "downloaded"}])]
-    posts[0]["replies"] = [{"images": [_img("https://x/r.png", "503 Server Error")]}]
+    posts[0]["replies"] = [{"images": [_img("https://x/r.png", SRC_503)]}]
     r = rec.reconcile_images(posts, {"unionMeta": {}}, require_files=None, probe_bad_images=False)
     assert r["passed"] is False
     assert r["retryableImages"] == 1
 
 
-# ---------------------------------------------------------------- 不许交接、不许放宽
-def test_no_tolerance_and_no_downgrade_left():
+# ---------------------------------------------------------------- 不许放宽、不许加重试
+def test_no_tolerance_for_our_own_missing_images():
     src = (_REPO / "cloud" / "_reconcile.py").read_text(encoding="utf-8")
-    assert "_TOLERABLE_RETRYABLE" not in src, "「能下到却没下」不得再设容忍上限"
-    assert "_TRANSIENT_TOKENS" not in src, "不得再按分片记录的瞬时错误把 recoverable 降级放行"
+    assert "_TOLERABLE_RETRYABLE" not in src, "我方原因没下到的图不得设容忍上限"
 
 
-def test_merge_does_not_hand_missing_images_to_next_slot():
+def test_merge_writes_no_ledger_for_missing_images():
+    """交下一档靠的是下一档全量重新下载，不靠台账；merge 不接手、不写台账。"""
     src = (_REPO / "cloud" / "runner.py").read_text(encoding="utf-8")
-    assert "image_failed" not in src, "图片没下到的帖不得写进跨档台账交下一档"
-    assert "写入待补台账" not in src, "merge 不得再把任何没做完的帖写进待补台账"
+    assert "image_failed" not in src
+    assert "写入待补台账" not in src
     assert "待下档补" not in src
+    assert "开始按 id 补抓" not in src and "def _refetch_full_post" not in src
 
 
-def test_shard_keeps_working_longer_than_source_bad_window():
-    """下载器多轮重试的轮数必须覆盖实测的源站坏窗口（run 48873184845：503 持续 ≥21 秒）。
+def test_merge_passes_final_slot_flag():
+    """merge 必须把「是不是最后一档」传给防线2，档位来自 plan。"""
+    src = (_REPO / "cloud" / "runner.py").read_text(encoding="utf-8")
+    assert "final_slot=_is_final_slot" in src
+    assert 'plan["slot"] = str(getattr(args, "slot", "") or "")[:5]' in src
 
-    下载器每轮退避 2/4/8/16/32 秒，第 5 轮在首次失败 30 秒之后、第 6 轮在 62 秒之后。
-    """
+
+def test_no_extra_retry_rounds():
+    """用户裁决：偶发 503 是正常波动，不用管，交下一档 —— 不加重试轮数。"""
     yml = (_REPO / ".github" / "workflows" / "crawl.yml").read_text(encoding="utf-8")
-    m = __import__("re").search(r'HUB_IMG_RETRY_ROUNDS:\s*"(\d+)"', yml)
-    assert m, "crawl.yml 必须显式设置 HUB_IMG_RETRY_ROUNDS"
-    rounds = int(m.group(1))
-    assert 5 <= rounds <= 6, f"轮数 {rounds}：≥5 才能越过 21 秒坏窗口，下载器代码封顶 6"
+    assert not re.search(r"HUB_IMG_RETRY_ROUNDS", yml), "不得设置 HUB_IMG_RETRY_ROUNDS（保持下载器默认 3 轮）"
