@@ -5168,7 +5168,12 @@ def do_merge_summary(args) -> int:
         from . import _pending as _pend2
 
         _done_ids = {int(p_.get("articleId") or 0) for p_ in merged if p_.get("articleId")}
-        _fail_map = {int(x): "unfinished" for x in (_unfinished_ids or [])}
+        # ⚠ 2026-12-12（用户规则：不能把没完成的任务交给别的）：分片未完成的帖不再写进跨档台账。
+        #   有未完成清单时本档已在 ⑨b-2 判不通过、不发布，台账本就传不出去；
+        #   日志再写「待下档继续」就是把问题往后排。下一档 plan 本来就全量扫描本期帖子。
+        _fail_map: dict[int, str] = {}
+        if _unfinished_ids:
+            log(f"[merge] 分片未完成的 {len(_unfinished_ids)} 帖不写入跨档台账：本档不通过、不发布、不交接下一档")
         # ⚠ 2026-11-27 根因修复：**图片下载失败的帖子也要进待补台账**。
         #
         #   原来 _fail_map 只收「帖子级漏帖」（_unfinished_ids），完全不看图片。
