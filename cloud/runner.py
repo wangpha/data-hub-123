@@ -3850,15 +3850,6 @@ def do_shard(args) -> int:
         else:
             log("[shard] 本片工作量在分片容量内，全部自己处理")
 
-        # 【临时提交·验证后立即回退】人为写一条未完成清单，验证 merge 对它判不通过
-        if source == "tuku" and int(shard_index) == 0 and planned_ids:
-            _guard.save_json(
-                work / "unfinished" / f"unfinished_{source}_{shard_index}.json",
-                {"source": source, "shard": shard_index, "ids": [sorted(planned_ids)[0]],
-                 "reason": "【临时】验证 merge 对未完成清单判不通过", "ts": _beijing_now_iso()},
-            )
-            log("[shard] 【临时】已人为写一条未完成清单（验证用）")
-
         if budget_dec["shortfall"] > 0:
             log(f"[shard] ⚠ {budget_dec['reason']}")
             log("[shard] ⚠ 建议：提高缓存命中率（连续跑同期限）> 增加分片数（付费）> 冷启动轮单独放宽时限（需批准）")
