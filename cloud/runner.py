@@ -2278,68 +2278,6 @@ def _fetch_missing_row(source: str, aid: int, period: int) -> dict | None:
         return None
 
 
-def _refetch_full_post(source: str, aid: int, period: int) -> dict | None:
-    """按 id 重新完整抓一帖（详情 + 回复 + 归一化），供 merge 补抓 unfinished 用。
-
-    ## 为什么不能复用 `_fetch_missing_row` + `build_post`
-    2026-12-08 实测 341 期：分片预算截断遗留 189 帖，merge 走
-    `build_post(_row_dahkg(raw, period), None)` 补齐，日志打「成功 189/189」。
-    但那 189 帖是**空壳**：
-      · `_row_dahkg` 输出里没有 `pictureList`，`build_post` 的图片只从
-        `detail["images"]` 或 `item["pictureList"]` 取 → **0 张图**
-      · `build_post` 不抓回复 → **0 条评论**
-      · 正文 `text` 只剩 zhaiyao 兜底
-    防线1 只核对帖子 id 是否存在，于是判「无缺失」，
-    而用户下载到的 Excel 里这 189 帖（15%）的评论/回复图/图内文字全没了。
-
-    本函数走**与分片采集完全相同的模块入口**，保证补出来的帖和正常采到的帖逐字段一致。
-    失败返回 None（调用方如实记进 unfinished/失败清单，不伪造空壳）。
-    """
-    if source == "dahkg":
-        from core import dahkg
-
-        raw = dahkg.fetch_detail(int(aid)) or {}
-        if not raw:
-            return None
-        row = _row_dahkg(raw, period)
-        posts, _stats = dahkg.collect_posts([row], period, workers=1)
-        return posts[0] if posts else None
-
-    if source == "aocai":
-        from core import forum as _fm
-
-        row = _fetch_missing_row("aocai", int(aid), period)
-        if not row:
-            return None
-        tid = int(row.get("tid") or aid)
-        thread = _fm.fetch_thread_detail(
-            tid, int(row.get("userid") or 0), include_replies=True, delay=0.0
-        )
-        if not thread:
-            return None
-        return _fm.normalize_thread(row, thread, period, include_replies=True)
-
-    # tuku
-    from core import scraper as _sm
-
-    raw = _sm.api_get("/unite49/h5/article/detail", {"articleId": int(aid)}) or {}
-    for wrapper in ("data", "result", "article"):
-        if isinstance(raw.get(wrapper), dict):
-            raw = raw[wrapper]
-            break
-    if not raw:
-        return None
-    row = _row_tuku(raw, period)
-    detail = _sm.process_detail(row, raw, None)
-    post = _sm.build_post(row, detail)
-    if not post:
-        return None
-    comments = _sm.fetch_post_comments(post, 0.0) or []
-    post["replies"] = comments
-    post["commentsAll"] = comments
-    return post
-
-
 def _fill_missing_items(source: str, picked: list[dict], planned_ids, period: int, log) -> tuple[list[dict], list[int]]:
     """把「planned_ids 里有、picked 里没有」的帖按 id 补齐。返回 (新 items, 补不上的 id 列表)。"""
     if not planned_ids:
@@ -4529,102 +4467,10 @@ def do_merge_summary(args) -> int:
                     planned.add(int(_aid))
                 except (TypeError, ValueError):
                     continue
-        # ⚠ 2026-11-23 根因修复（数据完整性专项审计 P0-2）：
-        #   原代码 `raise SystemExit(41)`（数量断言）排在 unfinished 收集之前，
-        #   导致「补抓链」在它唯一需要生效的场景（缺帖）下永远执行不到 ——
-        #   不缺帖时才执行，而那时它没用。100% 断链。
-        #
-        #   现在：在算 missing 之前，先读 unfinished 清单并**真实补抓**，
-        #   补到的帖追加进 merged / got_ids，补不到的才如实留给断言。
-        _unf_ids = _collect_unfinished(work, source, log)
-        if _unf_ids:
-            _still = sorted(x for x in _unf_ids if x not in got_ids)
-            if _still:
-                log(
-                    f"[merge-summary] 分片遗留 {len(_unf_ids)} 帖（预算截断），"
-                    f"其中 {len(_still)} 帖产物里仍缺 → 开始按 id 补抓"
-                )
-                _t_unf = time.time()
-                try:
-                    _unf_budget = float(os.environ.get("HUB_MERGE_UNFINISHED_SEC", "600") or 600)
-                except (TypeError, ValueError):
-                    _unf_budget = 600.0
-                _fixed_unf = 0
-                _fail_unf: list[int] = []
-                for _aid in _still:
-                    if time.time() - _t_unf > _unf_budget:
-                        _fail_unf.extend(_still[_still.index(_aid):])
-                        log(
-                            f"[merge-summary] ⚠ unfinished 补抓已用 "
-                            f"{time.time() - _t_unf:.0f}s（预算 {_unf_budget:.0f}s），"
-                            f"剩余如实上报"
-                        )
-                        break
-                    _row = None
-                    for _try in range(2):
-                        _row = _fetch_missing_row(source, int(_aid), period)
-                        if _row:
-                            break
-                        if _try < 1:
-                            time.sleep(1.0)
-                    if not _row:
-                        _fail_unf.append(int(_aid))
-                        continue
-                    # ⚠ 2026-12-08 根因修复（用户实测「341 期内容少三分之二」）：
-                    #   原来这里走 `build_post(_row, None)` —— 详情传 None。
-                    #   而 `_row_dahkg()` 输出的字段是 `_raw` + 顶层 11 字段，
-                    #   **没有 `pictureList`**，`build_post` 的
-                    #   `images = detail.get("images") or images_from_picture_list(item.get("pictureList"))`
-                    #   → 两条都空 → **0 张图**；`text` 也只剩 zhaiyao 兜底；
-                    #   更致命的是**完全没有回复**（replies 需要单独抓）。
-                    #
-                    #   实测 341 期：分片遗留 189 帖全部走这条路「补抓成功 189/189」，
-                    #   但它们都是空壳 —— 防线1 只核对帖子 id 存在，所以判「无缺失」，
-                    #   实际这 189 帖（占 15%）的评论/回复图/图内文字全丢。
-                    #
-                    #   修法：按源走**各自模块的完整抓取**（详情 + 回复 + 归一化），
-                    #   与分片采集同一条代码路径，绝不手搓空壳。
-                    try:
-                        _post = _refetch_full_post(source, int(_aid), period)
-                    except Exception as _exc:  # noqa: BLE001
-                        log(
-                            f"[merge-summary] ⚠ unfinished#{_aid} 补抓失败："
-                            f"{type(_exc).__name__}: {_exc}"
-                        )
-                        _fail_unf.append(int(_aid))
-                        continue
-                    if not _post:
-                        _fail_unf.append(int(_aid))
-                        continue
-                    # ⚠ 2026-11-24 根因修复（run 45401699704 实测：merge 报
-                    #   「unfinished 补抓完成：成功 2/2 帖」但防线1 仍「缺 2 帖
-                    #   [1544888, 1544962]」）：
-                    #   实测 `_fetch_missing_row("dahkg", aid)` 返回的列表行只有
-                    #     {'tid': 1544888, 'title':..., 'userid':..., '_raw':...}
-                    #   **没有 articleId**；而 `scraper.build_post(row, None)` 只读
-                    #     `as_int(item.get("articleId"))` → 得到 0
-                    #   → 补抓的 post.articleId = 0 → `merged` 里多了个 id=0 的空壳
-                    #   → `got_ids` 虽有 _aid（L169 手动 add），但防线1 是用
-                    #     `merged` 重新算 got_ids 的 → 那 2 帖仍判「缺」。
-                    #   修法：补抓出来的 post 必须回填真实 articleId。
-                    try:
-                        if not _post.get("articleId"):
-                            _post["articleId"] = int(_aid)
-                    except Exception:  # noqa: BLE001 - 回填失败就走原来的失败分支
-                        pass
-                    merged.append(_post)
-                    got_ids.add(int(_aid))
-                    _fixed_unf += 1
-                log(
-                    f"[merge-summary] unfinished 补抓完成：成功 {_fixed_unf}/{len(_still)} 帖"
-                    + (f"；仍缺 {len(_fail_unf)} 帖：{_fail_unf[:10]}" if _fail_unf else "")
-                )
-                # 补抓后重新算各片上报总数（用于日志一致性）
-                per_shard = [len(ps or []) for ps in shard_posts]
-                if _fixed_unf:
-                    per_shard.append(_fixed_unf)
-            else:
-                log(f"[merge-summary] 分片遗留 {len(_unf_ids)} 帖，产物已全部包含 → 无缺口")
+        # ⚠ 2026-12-12（用户规则：分片没做完就是分片失败，merge 不接手、不补抓、不推下一档）：
+        #   原来这里对分片遗留的帖「按 id 补抓」——走分片同一条采集路径抓详情+回复，
+        #   但 merge 的图片下载与 OCR 是强制禁用的 → 补出来的全是无图的壳。
+        #   现在整段删除：缺帖就按缺帖如实断言，未完成清单统一在下方 ⑨b-2 判不通过。
 
         missing = sorted(planned_set - got_ids) if planned_set else []
         extra = sorted(got_ids - planned_set) if planned_set else []
@@ -5298,20 +5144,16 @@ def do_merge_summary(args) -> int:
         log(f"[merge] ⚠ 读 unfinished 清单失败（不影响本轮）：{type(_exc).__name__}: {_exc}")
         _unfinished_ids = []
     if _unfinished_ids:
-        _got = {int(p_.get("articleId") or 0) for p_ in merged if p_.get("articleId")}
-        _still_missing = sorted(x for x in _unfinished_ids if x not in _got)
-        if _still_missing:
-            log(
-                f"[merge] ⚠ 分片遗留 {len(_unfinished_ids)} 帖（预算截断），"
-                f"其中 {len(_still_missing)} 帖产物里仍缺：{_still_missing[:15]}"
-            )
-            log(
-                "[merge] merge 只汇总不重采集（文档 4.2），不在此补抓；"
-                "这些帖交由【防线1 独立对账】判定——源站仍存在则判 missing 并整轮失败，"
-                "源站已删则归入 disappeared，下一轮 plan 会重新收录"
-            )
-        else:
-            log(f"[merge] 分片遗留 {len(_unfinished_ids)} 帖，产物已全部包含 → 无缺口")
+        # ⚠ 2026-12-12（用户规则：分片没做完就是分片失败，merge 不接手、不推下一档）：
+        #   原来这里只「如实报告」然后交给防线1 判，但被截断的帖不在产物的声明里，
+        #   aocai 的防线1/2 都查不出来 → 整轮标 success 却缺帖
+        #   （12-11 18:00 run 48759413034 这样丢了 328 帖）。
+        #   现在只要有未完成的帖，本档直接判不通过，原因回分片侧去查。
+        passed = False
+        log(
+            f"[merge] ❌ 分片有 {len(_unfinished_ids)} 帖未完成（预算截断/被中止）："
+            f"{sorted(_unfinished_ids)[:15]} → 本档判不通过；merge 只整合，不接手分片的采集"
+        )
 
     # ⚠ 2026-11-26 根因修复（跨档闭环断开 —— 与 do_plan 里「读待补台账」成对）：
     #
