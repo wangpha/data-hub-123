@@ -32,10 +32,16 @@ _PROBE_MAX_REDIRECTS = 3
 #: 可用环境变量 QODE_PROBE_ALLOWED_HOSTS 追加（逗号分隔）。
 _PROBE_ALLOWED_HOST_SUFFIXES = (
     "53040qq.com",          # dahkg 图床（走 Cloudflare）
+    "0ltx3a.com",           # dahkg 第二图床（http，336 期 55 张 / 346 期 66 张）
     "aliyuncs.com",         # aocai OSS 图床
     "mnvtp.com",            # aocai 备用图床
     "49tuku.com",           # tuku 图床
+    "jlidesign.com",        # tuku 图床（jmz/amo.jlidesign.com:4949，346 期全部图片）
 )
+# ⚠ 2026-12-12（run 48882497820 实测：dahkg 2 张回复图源站 404，本档却被判不通过）：
+#   上面这份白名单原来漏了 0ltx3a.com 和 jlidesign.com —— 也就是 tuku 的全部图片、
+#   dahkg 的第二图床从来没被求证过，一律记 unknown。以前 unknown 不阻塞所以看不出来；
+#   现在「无法确认」= 本档不通过，白名单不全就会误杀。源站换图床时这里必须跟着加。
 
 
 def _probe_host_allowed(host: str) -> bool:
@@ -1052,7 +1058,11 @@ def probe_image_urls(
         #   （见 safe_probe_url）。不通过则如实记 unknown，不请求、不阻塞。
         _allowed, _why = safe_probe_url(url)
         if not _allowed:
+            # 被拒 = 这张图无法向源站求证 → 防线2 会判不通过。必须把原因打出来，
+            # 否则日志里只有「能下到却没下 0 / 源站404或空 0 ← 不通过」，无从查起
+            # （run 48882497820 就是白名单漏了图床域名，一行解释都没有）。
             result[url] = {"kind": "unknown", "error": f"拒绝求证：{_why}"}
+            say(f"[求证图片] unknown -> 拒绝求证（{_why}），本档不通过：{url[-60:]}")
             return
 
         def _fetch() -> tuple[int, int]:

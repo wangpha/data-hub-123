@@ -5273,12 +5273,16 @@ def do_merge_summary(args) -> int:
             probe_bad_images=True,   # 坏图 URL 求证（只读 HEAD 请求）
             log=log,
         )
+        # 2026-12-12：「源站取不到」「无法确认」现在也判不通过，必须一起打出来 ——
+        #   run 48882497820 的教训：行里三个数全是 0 却写「不通过」，无从查起。
         log(
             f"[防线2] 图片对账：声明 {_image_check.get('declaredTotal', 0)} 张 / 实际 "
             f"{_image_check.get('actualTotal', 0)} 张 / 不符帖子 "
             f"{_image_check.get('mismatchPosts', 0)} / 能下到却没下 "
             f"{_image_check.get('retryableImages', 0)} / 源站404或空 "
-            f"{_image_check.get('unrecoverableImages', 0)}  ← "
+            f"{_image_check.get('unrecoverableImages', 0)} / 源站取不到 "
+            f"{_image_check.get('unavailableImages', 0)} / 无法确认 "
+            f"{_image_check.get('unknownImages', 0)}  ← "
             f"{'通过' if _image_check.get('passed') else '不通过'}"
         )
         # ⚠ 2026-11-25：把「不判失败」的几类也如实打出来，避免看起来像静默放过

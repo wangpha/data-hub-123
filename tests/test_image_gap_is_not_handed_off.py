@@ -122,6 +122,37 @@ def test_probe_source_5xx_is_unavailable(monkeypatch):
     assert r[IMG]["kind"] == "unavailable"
 
 
+# ---------------------------------------------------------------- 求证：域名白名单必须覆盖真实图床
+@pytest.mark.parametrize("host", [
+    "www43fdsafe3e32fdsafdsaf.53040qq.com",   # dahkg 主图床
+    "20281023vv.0ltx3a.com",                   # dahkg 第二图床（run 48882497820 因它漏了而误判不通过）
+    "lhzs-tk2.oss-cn-beijing.aliyuncs.com",    # aocai OSS
+    "api.mnvtp.com",                           # aocai 跳转层
+    "jmz.jlidesign.com",                       # tuku（端口 4949，hostname 不含端口）
+    "amo.jlidesign.com",                       # tuku 备用
+])
+def test_probe_whitelist_covers_every_real_image_host(host):
+    """白名单漏域名 = 这家源站的图永远「无法确认」= 本档误判不通过。
+
+    名单来自三源 346 期产物里实际出现过的全部图片域名（逐个统计过）。
+    """
+    assert rec._probe_host_allowed(host) is True, f"{host} 必须允许求证"
+
+
+@pytest.mark.parametrize("host", ["example.com", "169.254.169.254", "localhost", "internal.corp"])
+def test_probe_whitelist_still_refuses_non_source_hosts(host):
+    assert rec._probe_host_allowed(host) is False
+
+
+def test_refused_probe_is_logged_with_reason(monkeypatch):
+    """被拒的图必须打出原因（否则汇总行全是 0 却写不通过，无从查起）。"""
+    said: list[str] = []
+    monkeypatch.setattr(rec, "safe_probe_url", lambda u: (False, "非源站域名：evil.example"))
+    r = rec.probe_image_urls([IMG], attempts=1, log=said.append)
+    assert r[IMG]["kind"] == "unknown"
+    assert any("拒绝求证（非源站域名：evil.example）" in s for s in said), said
+
+
 # ---------------------------------------------------------------- 防线2：只认事实
 def _post(aid, images):
     return {"articleId": aid, "text": "正文", "images": images, "replies": []}
