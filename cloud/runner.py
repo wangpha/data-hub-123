@@ -1114,6 +1114,22 @@ def do_plan(args) -> int:
                     _hit_source = f"⚠ 读实测命中率失败（{type(_exc).__name__}）→ 按 0% 保守估算"
             _HIT_COST = 0.05          # 命中缓存的单图成本（实测 ~0.05s）
             _MISS_COST = 1.0          # 未命中的单图成本
+            # ⚠ 2026-12-11 根因修复（19:50 / 20:40 两档大量截断）：
+            #   plan 已经读到了实测命中率，但**只用来算权重**，没传给分片。
+            #   而分片侧的 `_hr_measured` 靠读 `state/hitrate_<源>.json` ——
+            #   分片 job **不检出数据仓**（只 `path: repo` 检代码仓），
+            #   那个文件根本不存在 → 回退到 `HIT_RATE_HISTORY = 0.35` 常量。
+            #
+            #   实测后果（run 48784529254 分片 dahkg#10）：
+            #     「按假设值命中率 35% → 预计 33.9 分钟 → 容量内只能处理 101 帖」
+            #     而本档实测命中率 71.3% → 本该只需 16.4 分钟、不截断。
+            #     结果 136 帖被写进 unfinished 交 merge 补抓，
+            #     而 merge 强制 NO_IMAGES=true → 这 136 帖的 464 张图全 `<empty>`
+            #     → 防线2 判失败 → 整档 failure。
+            #
+            #   修法：把 plan 读到的实测命中率随 plan json 传给分片（同一份 artifact）。
+            plan["measuredHitRate"] = round(float(_est_hit), 4)
+            plan["measuredHitRateSource"] = _hit_source
             log(
                 f"[plan] 权重按缓存命中率打折：缓存池 {_pool_size} 条 / 全量 {_total_imgs_all} 图"
                 f" → 估算命中率 {_est_hit * 100:.0f}%（来源：{_hit_source}）"
@@ -3677,14 +3693,34 @@ def do_shard(args) -> int:
         #   注意方向性：这里调高命中率会让容量变大，所以只在有实测值时才用，
         #   且用 min(实测, 0.95) 防止拿满命中率把容量算成无限。
         _hr_measured = None
-        try:
-            _hr_data = _guard.load_json(_resolve_state_dir(args, work) / f"hitrate_{source}.json", {})
-            if isinstance(_hr_data, dict):
-                _hr_v = _hr_data.get("hitRate")
-                if _hr_v is not None:
-                    _hr_measured = max(0.0, min(0.95, float(_hr_v)))
-        except Exception as _exc:  # noqa: BLE001 - 读不到就用常量，不影响主流程
-            log(f"[shard] ⚠ 读实测命中率失败（沿用假设值）：{type(_exc).__name__}: {_exc}")
+        # ⚠ 2026-12-11 根因修复（分片读不到实测命中率 → 恒用 0.35 → 大量截断）：
+        #   分片 job **不检出数据仓**，`state/hitrate_<源>.json` 不存在，
+        #   所以原来恒回退到 `HIT_RATE_HISTORY = 0.35`。
+        #   实测（run 48784529254 shard10）：「按假设值命中率 35% → 预计 33.9 分钟
+        #   → 容量内只能处理 101 帖」，而本档实测 71.3% → 本该 16.4 分钟不截断。
+        #   → 136 帖被截断交 merge 补抓，merge 不下载图片 → 464 张图 `<empty>` → 整档失败。
+        #
+        #   修法：**优先用 plan 传来的实测命中率**（同一份 plan artifact，必然存在），
+        #   其次才是数据仓的 hitrate 文件，最后才回退常量。
+        _plan_hit = plan.get("measuredHitRate")
+        if _plan_hit is not None:
+            try:
+                _hr_measured = max(0.0, min(0.95, float(_plan_hit)))
+                log(
+                    f"[shard] 实测命中率来自 plan：{_hr_measured * 100:.0f}%"
+                    f"（来源：{plan.get('measuredHitRateSource') or 'plan'}）"
+                )
+            except (TypeError, ValueError):
+                _hr_measured = None
+        if _hr_measured is None:
+            try:
+                _hr_data = _guard.load_json(_resolve_state_dir(args, work) / f"hitrate_{source}.json", {})
+                if isinstance(_hr_data, dict):
+                    _hr_v = _hr_data.get("hitRate")
+                    if _hr_v is not None:
+                        _hr_measured = max(0.0, min(0.95, float(_hr_v)))
+            except Exception as _exc:  # noqa: BLE001 - 读不到就用常量，不影响主流程
+                log(f"[shard] ⚠ 读实测命中率失败（沿用假设值）：{type(_exc).__name__}: {_exc}")
         budget_est = _budget.estimate_effective_seconds(
             cpu, cached, total_imgs, hit_rate_history=_hr_measured
         )
