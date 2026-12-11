@@ -794,6 +794,14 @@ jobs:
           repository: wangpha/data-hub-123-store
           token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
+          # ⚠ 2026-12-11 根因修复（checkout 占满 8.6 GB → 每档白等 ~5.6 分钟）：
+          #   数据仓约 8.6 GB（data/ 存全部期号图片），但 plan 只读 `state/`
+          #   （期号 / hashsnapshot / user_shard，合计约 25 MB）。
+          #   原来整仓 checkout 实测 169s，merge 168s —— 单档白等 5.6 分钟。
+          #   `sparse-checkout` 会让 actions/checkout 用 `--filter=blob:none`
+          #   拉取（checkout v4 src/git-source-provider.ts:168-169），
+          #   只下载 state/ 需要的 blob，其余按需懒加载。
+          sparse-checkout: state
       - name: 安装依赖
         working-directory: repo
         run: |
@@ -1898,6 +1906,9 @@ jobs:
           repository: wangpha/data-hub-123-store
           token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
+          # ⚠ 2026-12-11 根因修复：merge 只读 `state/`（约 25 MB），
+          #   却整仓 checkout 8.6 GB（实测 168s）。详见 prepare job 同名步骤。
+          sparse-checkout: state
       - name: 安装系统依赖（opencv 需要 libGL）
         run: |
           sudo apt-get update -qq
@@ -2146,6 +2157,9 @@ jobs:
           repository: wangpha/data-hub-123-store
           token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
+          # ⚠ 2026-12-11 根因修复：merge 只读 `state/`（约 25 MB），
+          #   却整仓 checkout 8.6 GB（实测 168s）。详见 prepare job 同名步骤。
+          sparse-checkout: state
       - name: 安装系统依赖（opencv 需要 libGL）
         run: |
           sudo apt-get update -qq
@@ -2368,6 +2382,9 @@ jobs:
           repository: wangpha/data-hub-123-store
           token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
+          # ⚠ 2026-12-11 根因修复：merge 只读 `state/`（约 25 MB），
+          #   却整仓 checkout 8.6 GB（实测 168s）。详见 prepare job 同名步骤。
+          sparse-checkout: state
       - name: 安装系统依赖（opencv 需要 libGL）
         run: |
           sudo apt-get update -qq
