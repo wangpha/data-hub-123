@@ -951,7 +951,10 @@ jobs:
         #     · 真有缺失时才 `apt-get update`，且只更新 ubuntu 官方源
         #       （`-o Dir::Etc::sourcelist` 指定官方源文件，不碰微软源）
         run: |
-          if dpkg -s libgl1 libglib2.0-0 >/dev/null 2>&1; then
+          # ⚠ 2026-12-11：ubuntu-24.04 上 glib 包名是 libglib2.0-0t64
+          #   （实测 12:00 档日志：「libglib2.0-0t64 is already the newest version」），
+          #   `dpkg -s libglib2.0-0` 在 24.04 会失败 → 白跑 apt。两个名字都认。
+          if dpkg -s libgl1 >/dev/null 2>&1 && { dpkg -s libglib2.0-0 >/dev/null 2>&1 || dpkg -s libglib2.0-0t64 >/dev/null 2>&1; }; then
             echo "libgl1 / libglib2.0-0 已预装 → 跳过 apt（避免无关源 403 拖挂 job）"
             exit 0
           fi
@@ -1371,7 +1374,10 @@ jobs:
         #     · 真有缺失时才 `apt-get update`，且只更新 ubuntu 官方源
         #       （`-o Dir::Etc::sourcelist` 指定官方源文件，不碰微软源）
         run: |
-          if dpkg -s libgl1 libglib2.0-0 >/dev/null 2>&1; then
+          # ⚠ 2026-12-11：ubuntu-24.04 上 glib 包名是 libglib2.0-0t64
+          #   （实测 12:00 档日志：「libglib2.0-0t64 is already the newest version」），
+          #   `dpkg -s libglib2.0-0` 在 24.04 会失败 → 白跑 apt。两个名字都认。
+          if dpkg -s libgl1 >/dev/null 2>&1 && { dpkg -s libglib2.0-0 >/dev/null 2>&1 || dpkg -s libglib2.0-0t64 >/dev/null 2>&1; }; then
             echo "libgl1 / libglib2.0-0 已预装 → 跳过 apt（避免无关源 403 拖挂 job）"
             exit 0
           fi
@@ -1687,7 +1693,10 @@ jobs:
         #     · 真有缺失时才 `apt-get update`，且只更新 ubuntu 官方源
         #       （`-o Dir::Etc::sourcelist` 指定官方源文件，不碰微软源）
         run: |
-          if dpkg -s libgl1 libglib2.0-0 >/dev/null 2>&1; then
+          # ⚠ 2026-12-11：ubuntu-24.04 上 glib 包名是 libglib2.0-0t64
+          #   （实测 12:00 档日志：「libglib2.0-0t64 is already the newest version」），
+          #   `dpkg -s libglib2.0-0` 在 24.04 会失败 → 白跑 apt。两个名字都认。
+          if dpkg -s libgl1 >/dev/null 2>&1 && { dpkg -s libglib2.0-0 >/dev/null 2>&1 || dpkg -s libglib2.0-0t64 >/dev/null 2>&1; }; then
             echo "libgl1 / libglib2.0-0 已预装 → 跳过 apt（避免无关源 403 拖挂 job）"
             exit 0
           fi
@@ -2010,7 +2019,10 @@ jobs:
         #     · 真有缺失时才 `apt-get update`，且只更新 ubuntu 官方源
         #       （`-o Dir::Etc::sourcelist` 指定官方源文件，不碰微软源）
         run: |
-          if dpkg -s libgl1 libglib2.0-0 >/dev/null 2>&1; then
+          # ⚠ 2026-12-11：ubuntu-24.04 上 glib 包名是 libglib2.0-0t64
+          #   （实测 12:00 档日志：「libglib2.0-0t64 is already the newest version」），
+          #   `dpkg -s libglib2.0-0` 在 24.04 会失败 → 白跑 apt。两个名字都认。
+          if dpkg -s libgl1 >/dev/null 2>&1 && { dpkg -s libglib2.0-0 >/dev/null 2>&1 || dpkg -s libglib2.0-0t64 >/dev/null 2>&1; }; then
             echo "libgl1 / libglib2.0-0 已预装 → 跳过 apt（避免无关源 403 拖挂 job）"
             exit 0
           fi
@@ -2282,7 +2294,10 @@ jobs:
         #     · 真有缺失时才 `apt-get update`，且只更新 ubuntu 官方源
         #       （`-o Dir::Etc::sourcelist` 指定官方源文件，不碰微软源）
         run: |
-          if dpkg -s libgl1 libglib2.0-0 >/dev/null 2>&1; then
+          # ⚠ 2026-12-11：ubuntu-24.04 上 glib 包名是 libglib2.0-0t64
+          #   （实测 12:00 档日志：「libglib2.0-0t64 is already the newest version」），
+          #   `dpkg -s libglib2.0-0` 在 24.04 会失败 → 白跑 apt。两个名字都认。
+          if dpkg -s libgl1 >/dev/null 2>&1 && { dpkg -s libglib2.0-0 >/dev/null 2>&1 || dpkg -s libglib2.0-0t64 >/dev/null 2>&1; }; then
             echo "libgl1 / libglib2.0-0 已预装 → 跳过 apt（避免无关源 403 拖挂 job）"
             exit 0
           fi
@@ -2528,7 +2543,10 @@ jobs:
         #     · 真有缺失时才 `apt-get update`，且只更新 ubuntu 官方源
         #       （`-o Dir::Etc::sourcelist` 指定官方源文件，不碰微软源）
         run: |
-          if dpkg -s libgl1 libglib2.0-0 >/dev/null 2>&1; then
+          # ⚠ 2026-12-11：ubuntu-24.04 上 glib 包名是 libglib2.0-0t64
+          #   （实测 12:00 档日志：「libglib2.0-0t64 is already the newest version」），
+          #   `dpkg -s libglib2.0-0` 在 24.04 会失败 → 白跑 apt。两个名字都认。
+          if dpkg -s libgl1 >/dev/null 2>&1 && { dpkg -s libglib2.0-0 >/dev/null 2>&1 || dpkg -s libglib2.0-0t64 >/dev/null 2>&1; }; then
             echo "libgl1 / libglib2.0-0 已预装 → 跳过 apt（避免无关源 403 拖挂 job）"
             exit 0
           fi
