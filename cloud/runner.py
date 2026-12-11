@@ -2424,6 +2424,13 @@ def _patch_shard(source: str, shard: int, total: int, sink: dict, planned_ids: s
         if original is None:
             return
         def patched(*a, **kw):
+            # ⚠ 2026-12-11：分片只需要本片那几十帖，却扫全部页 × 3 轮。
+            #   实测分片 dahkg#7（run 48547978180）扫 **201 页** 只处理 46 帖
+            #   → 该片「其他 323.5 秒」的主因。
+            #   把 planned_ids 传给 scan_period，收齐就提前停（缺一个则照常扫完）。
+            #   ⚠ 只有 dahkg 的 scan_period 支持该参数；其他源不传，行为不变。
+            if planned_ids and name == "scan_period" and source == "dahkg":
+                kw["stop_when_ids"] = set(planned_ids)
             return _slice_items(original(*a, **kw), shard, total, sink, planned_ids=planned_ids,
                                  mine_users=mine_users, source=source)
         setattr(mod, name, patched)
