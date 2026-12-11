@@ -5265,33 +5265,6 @@ def do_merge_summary(args) -> int:
         passed = False
         _post_check = {"passed": False, "error": f"{type(_exc).__name__}: {_exc}"}
 
-    # 【临时·马上回退】验证防线2：人为把 1 张已下到的 mnvtp 图标成 error（源站 503）
-    try:
-        _forced: list[str] = []
-
-        def _force_one(_obj) -> None:
-            if isinstance(_obj, dict):
-                if (
-                    not _forced
-                    and str(_obj.get("downloadStatus") or "") == "downloaded"
-                    and "mnvtp.com" in str(_obj.get("url") or "")
-                ):
-                    _u = str(_obj.get("url"))
-                    _obj["downloadStatus"] = "error"
-                    _obj["downloadError"] = f"503 Server Error: Service Unavailable for url: {_u}"
-                    _forced.append(_u)
-                for _v in _obj.values():
-                    _force_one(_v)
-            elif isinstance(_obj, list):
-                for _v in _obj:
-                    _force_one(_v)
-
-        for _p_ in merged:
-            _force_one(_p_)
-        log(f"[merge] 【临时验证】人为把 {len(_forced)} 张已下到的图标成 error（源站 503）：{[_u[-50:] for _u in _forced]}")
-    except Exception as _exc:  # noqa: BLE001
-        log(f"[merge] 【临时验证】注入失败：{type(_exc).__name__}: {_exc}")
-
     log("[防线2] ===== 图片独立对账（R12 绝不漏图）=====")
     try:
         _image_check = _reconcile.reconcile_images(
