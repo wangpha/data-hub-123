@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import concurrent.futures
 import ipaddress
 import json
 import os
@@ -179,8 +180,10 @@ def independent_scan_dahkg(
     late_ids: dict[int, float] = {}
     page_errors: list[dict] = []
 
-    for sort_type in (1, 3):
+    def _scan_sort(sort_type: int) -> tuple[dict[int, float], list[dict]]:
         ids: dict[int, dict] = {}
+        late: dict[int, float] = {}
+        errs: list[dict] = []
         streak = 0
         # ⚠ 2026-11-30 根因修复（**跨期边界导致 merge 防线1 扫 0 帖 → 整轮超时**）：
         #   原逻辑：连续 empty_streak_stop 页没命中就停。
@@ -208,7 +211,7 @@ def independent_scan_dahkg(
                 ),
                 "dahkg",
                 say,
-                page_errors,
+                errs,
                 {"sortType": sort_type, "page": page},
             )
             if data is None:
@@ -227,7 +230,7 @@ def independent_scan_dahkg(
                 ts = _ts_dahkg(row)
                 if created_before and ts and ts > created_before:
                     if aid:
-                        late_ids[aid] = ts
+                        late[aid] = ts
                     continue
                 if aid:
                     ids[aid] = {
@@ -257,6 +260,17 @@ def independent_scan_dahkg(
             "ids": ids,
         }
         say(f"[独立扫描] sortType={sort_type}: {pages} 页 / 本期 {len(ids)} 帖（{per_sort[f'sortType{sort_type}']['elapsed']}s）")
+        return late, errs
+
+    # ⚠ 2026-12-11：两种排序的扫描**互不依赖**，原来串行跑。
+    #   实测 20:40 档 merge：sortType=1 106.95s + sortType=3 152.14s = 259s，
+    #   串行白等 107 秒。改成并行后墙钟 = max(两者)。
+    #   语义一字未改：两个口径仍各自完整翻页、仍取并集、判定标准不变。
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _pool:
+        _scans = list(_pool.map(_scan_sort, (1, 3)))
+    for _late, _errs in _scans:
+        late_ids.update(_late)
+        page_errors.extend(_errs)
 
     union: dict[int, dict] = {}
     for key in per_sort:
