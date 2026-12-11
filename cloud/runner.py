@@ -3462,11 +3462,21 @@ def _summarize_shards(work: Path, source: str, log) -> dict:
             #   （`ocrEffectiveSec` 是公式估算值，在 raw_rate>=hist 时恒等于 e2e，
             #     命中率参数被抵消，实测已证与真实成本差 6.7 倍。）
             _eff_m = data.get("ocrEffectiveSecMeasured")
-            if _eff_m:
+            _eff_n = int(data.get("ocrEffectiveSampleImages") or 0)
+            # ⚠ 样本量护栏（2026-12-11 实测教训）：验证轮每片只有 40 图
+            #   → 实测 1.108 秒/图（区间 0.574~2.350，差 4 倍）；
+            #   拿它算 3045 图 = 56.2 分钟 → 又会截断。
+            #   小样本的实测值比公式估算更不可靠，所以只收 ≥500 图/片 的样本。
+            if _eff_m and _eff_n >= 500:
                 try:
                     stats["ocrEffectiveMeasureds"].append(float(_eff_m))
                 except (TypeError, ValueError):
                     pass
+            elif _eff_m:
+                stats.setdefault("ocrEffectiveSkipped", []).append(
+                    {"shard": data.get("shard"), "images": _eff_n,
+                     "effective": round(float(_eff_m), 4)}
+                )
 
     if stats["ocrHitRates"]:
         hrs = sorted(stats["ocrHitRates"])
@@ -4136,10 +4146,17 @@ def do_shard(args) -> int:
             #   这是唯一可信的「每图真实成本」，供下一轮预算直接用。
             #   ⚠ 分母用 `budget_est["total_images"]`（本片被分配的图数），
             #     与 `run_seconds`（本片真实墙钟）同属「本片」，量纲一致。
+            #
+            # ⚠ 2026-12-11 样本量护栏（实测教训）：
+            #   验证轮 run 48795605730 每片只有 40 图 → 实测 1.108 秒/图
+            #   （区间 0.574~2.350，差 4 倍）。若拿它算 3045 图 = 56.2 分钟
+            #   → 又会截断。**小样本的实测值比公式估算更不可靠**。
+            #   所以同时上报样本量，merge 只采信 ≥500 图/片 的样本。
             "ocrEffectiveSecMeasured": (
                 round(run_seconds / max(1, int(budget_est.get("total_images") or 0)), 4)
                 if run_seconds > 0 else 0.0
             ),
+            "ocrEffectiveSampleImages": int(budget_est.get("total_images") or 0),
             "budgetTransfer": budget_dec.get("transfer", 0),
             "budgetShortfall": budget_dec.get("shortfall", 0),
             "plannedImages": budget_est.get("total_images", 0),
@@ -5845,6 +5862,15 @@ def do_merge_summary(args) -> int:
                 f"[merge-summary] 已落盘实测每图成本 effective_{source}.json："
                 f"{_eff_med:.3f} 秒/图（{len(_effs)} 片，区间 "
                 f"{_effs[0]:.3f}~{_effs[-1]:.3f}，供下一轮预算）"
+            )
+        else:
+            # ⚠ 样本不足时必须明说，不能静默（下一轮会退回公式估算）
+            _skipped = (_shard_stats or {}).get("ocrEffectiveSkipped") or []
+            log(
+                f"[merge-summary] ⚠ 本轮无足够大的实测样本（需 ≥500 图/片）"
+                f"→ 不落盘 effective_{source}.json，下一轮沿用上次实测值或公式估算"
+                + (f"；跳过 {len(_skipped)} 片（图数 "
+                   f"{[x.get('images') for x in _skipped[:5]]}）" if _skipped else "")
             )
     except Exception as _exc:  # noqa: BLE001
         log(f"[merge-summary] ⚠ 写实测每图成本失败（不影响产物）：{type(_exc).__name__}: {_exc}")

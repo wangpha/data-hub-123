@@ -128,3 +128,28 @@ def test_shard_prefers_measured_effective_seconds():
     assert "0.02 <= _eff_measured <= 3.0" in src, (
         "实测值必须有合理区间护栏 0.02~3.0 秒/图，避免脏数据把容量算成无限"
     )
+
+
+def test_measured_value_requires_large_sample():
+    """实测每图成本必须带样本量护栏（≥500 图/片）。
+
+    ## 为什么（run 48795605730 实测教训）
+
+    验证轮每片只有 **40 图**，实测出 1.108 秒/图（区间 0.574~2.350，差 4 倍）。
+    若拿它算 3045 图 = **56.2 分钟** → 又会截断 → 又走
+    「截断 → merge 补抓 → 图 `<empty>` → 整档 failure」的死循环。
+
+    **小样本的实测值比公式估算更不可靠**，所以必须按样本量过滤。
+    """
+    src = (_REPO / "cloud" / "runner.py").read_text(encoding="utf-8")
+    assert '"ocrEffectiveSampleImages"' in src, (
+        "分片必须上报实测样本量 `ocrEffectiveSampleImages` —— "
+        "否则 merge 无法判断实测值是否可信（40 图的样本会算出 56 分钟）"
+    )
+    assert "_eff_n >= 500" in src, (
+        "merge 必须只采信 ≥500 图/片 的实测样本 —— "
+        "小样本噪声可达 4 倍，比公式估算更不可靠"
+    )
+    assert "本轮无足够大的实测样本" in src, (
+        "样本不足时必须如实记录，不能静默跳过（否则下一轮不知道为什么退回公式）"
+    )
