@@ -934,8 +934,29 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: 安装系统依赖（opencv 需要 libGL）
+        # ⚠ 2026-12-11 根因修复（15:00 / 19:50 两档 failure）：
+        #   原来无条件跑 `sudo apt-get update -qq`，而 GitHub runner 镜像自带
+        #   `packages.microsoft.com` 源 —— 该源在 2026-12-11 起返回
+        #   403 Forbidden + "no longer signed"，`apt-get update` 整体退出码 100，
+        #   直接把分片 job 打挂（实测分片 dahkg#5：exit code 100 → job failure
+        #   → 合并 dahkg 缺片 → 整档 failure）。
+        #
+        #   而这两包**镜像里本来就预装**（实测 12:00 档日志：
+        #     libgl1 is already the newest version (1.7.0-1build1)
+        #     libglib2.0-0t64 is already the newest version (2.80.0-6ubuntu3.10)
+        #   ）—— 这次 apt 的唯一作用就是「确认已装」，却因为无关的源把 job 搞挂。
+        #
+        #   修法（治根因，不是吞异常）：
+        #     · 先 `dpkg -s` 检查两包是否已装；**都装了就直接跳过 apt**
+        #     · 真有缺失时才 `apt-get update`，且只更新 ubuntu 官方源
+        #       （`-o Dir::Etc::sourcelist` 指定官方源文件，不碰微软源）
         run: |
-          sudo apt-get update -qq
+          if dpkg -s libgl1 libglib2.0-0 >/dev/null 2>&1; then
+            echo "libgl1 / libglib2.0-0 已预装 → 跳过 apt（避免无关源 403 拖挂 job）"
+            exit 0
+          fi
+          echo "检测到依赖缺失 → 只更新 ubuntu 官方源后安装"
+          sudo apt-get update -qq             -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources"             -o Dir::Etc::sourceparts="-"             -o APT::Get::List-Cleanup="0"
           sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
       - name: 恢复 pip 缓存
         uses: actions/cache@v4
@@ -1333,8 +1354,29 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: 安装系统依赖（opencv 需要 libGL）
+        # ⚠ 2026-12-11 根因修复（15:00 / 19:50 两档 failure）：
+        #   原来无条件跑 `sudo apt-get update -qq`，而 GitHub runner 镜像自带
+        #   `packages.microsoft.com` 源 —— 该源在 2026-12-11 起返回
+        #   403 Forbidden + "no longer signed"，`apt-get update` 整体退出码 100，
+        #   直接把分片 job 打挂（实测分片 dahkg#5：exit code 100 → job failure
+        #   → 合并 dahkg 缺片 → 整档 failure）。
+        #
+        #   而这两包**镜像里本来就预装**（实测 12:00 档日志：
+        #     libgl1 is already the newest version (1.7.0-1build1)
+        #     libglib2.0-0t64 is already the newest version (2.80.0-6ubuntu3.10)
+        #   ）—— 这次 apt 的唯一作用就是「确认已装」，却因为无关的源把 job 搞挂。
+        #
+        #   修法（治根因，不是吞异常）：
+        #     · 先 `dpkg -s` 检查两包是否已装；**都装了就直接跳过 apt**
+        #     · 真有缺失时才 `apt-get update`，且只更新 ubuntu 官方源
+        #       （`-o Dir::Etc::sourcelist` 指定官方源文件，不碰微软源）
         run: |
-          sudo apt-get update -qq
+          if dpkg -s libgl1 libglib2.0-0 >/dev/null 2>&1; then
+            echo "libgl1 / libglib2.0-0 已预装 → 跳过 apt（避免无关源 403 拖挂 job）"
+            exit 0
+          fi
+          echo "检测到依赖缺失 → 只更新 ubuntu 官方源后安装"
+          sudo apt-get update -qq             -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources"             -o Dir::Etc::sourceparts="-"             -o APT::Get::List-Cleanup="0"
           sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
       - name: 恢复 pip 缓存
         uses: actions/cache@v4
@@ -1628,8 +1670,29 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: 安装系统依赖（opencv 需要 libGL）
+        # ⚠ 2026-12-11 根因修复（15:00 / 19:50 两档 failure）：
+        #   原来无条件跑 `sudo apt-get update -qq`，而 GitHub runner 镜像自带
+        #   `packages.microsoft.com` 源 —— 该源在 2026-12-11 起返回
+        #   403 Forbidden + "no longer signed"，`apt-get update` 整体退出码 100，
+        #   直接把分片 job 打挂（实测分片 dahkg#5：exit code 100 → job failure
+        #   → 合并 dahkg 缺片 → 整档 failure）。
+        #
+        #   而这两包**镜像里本来就预装**（实测 12:00 档日志：
+        #     libgl1 is already the newest version (1.7.0-1build1)
+        #     libglib2.0-0t64 is already the newest version (2.80.0-6ubuntu3.10)
+        #   ）—— 这次 apt 的唯一作用就是「确认已装」，却因为无关的源把 job 搞挂。
+        #
+        #   修法（治根因，不是吞异常）：
+        #     · 先 `dpkg -s` 检查两包是否已装；**都装了就直接跳过 apt**
+        #     · 真有缺失时才 `apt-get update`，且只更新 ubuntu 官方源
+        #       （`-o Dir::Etc::sourcelist` 指定官方源文件，不碰微软源）
         run: |
-          sudo apt-get update -qq
+          if dpkg -s libgl1 libglib2.0-0 >/dev/null 2>&1; then
+            echo "libgl1 / libglib2.0-0 已预装 → 跳过 apt（避免无关源 403 拖挂 job）"
+            exit 0
+          fi
+          echo "检测到依赖缺失 → 只更新 ubuntu 官方源后安装"
+          sudo apt-get update -qq             -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources"             -o Dir::Etc::sourceparts="-"             -o APT::Get::List-Cleanup="0"
           sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
       - name: 恢复 pip 缓存
         uses: actions/cache@v4
@@ -1930,8 +1993,29 @@ jobs:
           #   却整仓 checkout 8.6 GB（实测 168s）。详见 prepare job 同名步骤。
           sparse-checkout: state
       - name: 安装系统依赖（opencv 需要 libGL）
+        # ⚠ 2026-12-11 根因修复（15:00 / 19:50 两档 failure）：
+        #   原来无条件跑 `sudo apt-get update -qq`，而 GitHub runner 镜像自带
+        #   `packages.microsoft.com` 源 —— 该源在 2026-12-11 起返回
+        #   403 Forbidden + "no longer signed"，`apt-get update` 整体退出码 100，
+        #   直接把分片 job 打挂（实测分片 dahkg#5：exit code 100 → job failure
+        #   → 合并 dahkg 缺片 → 整档 failure）。
+        #
+        #   而这两包**镜像里本来就预装**（实测 12:00 档日志：
+        #     libgl1 is already the newest version (1.7.0-1build1)
+        #     libglib2.0-0t64 is already the newest version (2.80.0-6ubuntu3.10)
+        #   ）—— 这次 apt 的唯一作用就是「确认已装」，却因为无关的源把 job 搞挂。
+        #
+        #   修法（治根因，不是吞异常）：
+        #     · 先 `dpkg -s` 检查两包是否已装；**都装了就直接跳过 apt**
+        #     · 真有缺失时才 `apt-get update`，且只更新 ubuntu 官方源
+        #       （`-o Dir::Etc::sourcelist` 指定官方源文件，不碰微软源）
         run: |
-          sudo apt-get update -qq
+          if dpkg -s libgl1 libglib2.0-0 >/dev/null 2>&1; then
+            echo "libgl1 / libglib2.0-0 已预装 → 跳过 apt（避免无关源 403 拖挂 job）"
+            exit 0
+          fi
+          echo "检测到依赖缺失 → 只更新 ubuntu 官方源后安装"
+          sudo apt-get update -qq             -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources"             -o Dir::Etc::sourceparts="-"             -o APT::Get::List-Cleanup="0"
           sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
       - name: 恢复 pip 缓存
         uses: actions/cache@v4
@@ -2181,8 +2265,29 @@ jobs:
           #   却整仓 checkout 8.6 GB（实测 168s）。详见 prepare job 同名步骤。
           sparse-checkout: state
       - name: 安装系统依赖（opencv 需要 libGL）
+        # ⚠ 2026-12-11 根因修复（15:00 / 19:50 两档 failure）：
+        #   原来无条件跑 `sudo apt-get update -qq`，而 GitHub runner 镜像自带
+        #   `packages.microsoft.com` 源 —— 该源在 2026-12-11 起返回
+        #   403 Forbidden + "no longer signed"，`apt-get update` 整体退出码 100，
+        #   直接把分片 job 打挂（实测分片 dahkg#5：exit code 100 → job failure
+        #   → 合并 dahkg 缺片 → 整档 failure）。
+        #
+        #   而这两包**镜像里本来就预装**（实测 12:00 档日志：
+        #     libgl1 is already the newest version (1.7.0-1build1)
+        #     libglib2.0-0t64 is already the newest version (2.80.0-6ubuntu3.10)
+        #   ）—— 这次 apt 的唯一作用就是「确认已装」，却因为无关的源把 job 搞挂。
+        #
+        #   修法（治根因，不是吞异常）：
+        #     · 先 `dpkg -s` 检查两包是否已装；**都装了就直接跳过 apt**
+        #     · 真有缺失时才 `apt-get update`，且只更新 ubuntu 官方源
+        #       （`-o Dir::Etc::sourcelist` 指定官方源文件，不碰微软源）
         run: |
-          sudo apt-get update -qq
+          if dpkg -s libgl1 libglib2.0-0 >/dev/null 2>&1; then
+            echo "libgl1 / libglib2.0-0 已预装 → 跳过 apt（避免无关源 403 拖挂 job）"
+            exit 0
+          fi
+          echo "检测到依赖缺失 → 只更新 ubuntu 官方源后安装"
+          sudo apt-get update -qq             -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources"             -o Dir::Etc::sourceparts="-"             -o APT::Get::List-Cleanup="0"
           sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
       - name: 恢复 pip 缓存
         uses: actions/cache@v4
@@ -2406,8 +2511,29 @@ jobs:
           #   却整仓 checkout 8.6 GB（实测 168s）。详见 prepare job 同名步骤。
           sparse-checkout: state
       - name: 安装系统依赖（opencv 需要 libGL）
+        # ⚠ 2026-12-11 根因修复（15:00 / 19:50 两档 failure）：
+        #   原来无条件跑 `sudo apt-get update -qq`，而 GitHub runner 镜像自带
+        #   `packages.microsoft.com` 源 —— 该源在 2026-12-11 起返回
+        #   403 Forbidden + "no longer signed"，`apt-get update` 整体退出码 100，
+        #   直接把分片 job 打挂（实测分片 dahkg#5：exit code 100 → job failure
+        #   → 合并 dahkg 缺片 → 整档 failure）。
+        #
+        #   而这两包**镜像里本来就预装**（实测 12:00 档日志：
+        #     libgl1 is already the newest version (1.7.0-1build1)
+        #     libglib2.0-0t64 is already the newest version (2.80.0-6ubuntu3.10)
+        #   ）—— 这次 apt 的唯一作用就是「确认已装」，却因为无关的源把 job 搞挂。
+        #
+        #   修法（治根因，不是吞异常）：
+        #     · 先 `dpkg -s` 检查两包是否已装；**都装了就直接跳过 apt**
+        #     · 真有缺失时才 `apt-get update`，且只更新 ubuntu 官方源
+        #       （`-o Dir::Etc::sourcelist` 指定官方源文件，不碰微软源）
         run: |
-          sudo apt-get update -qq
+          if dpkg -s libgl1 libglib2.0-0 >/dev/null 2>&1; then
+            echo "libgl1 / libglib2.0-0 已预装 → 跳过 apt（避免无关源 403 拖挂 job）"
+            exit 0
+          fi
+          echo "检测到依赖缺失 → 只更新 ubuntu 官方源后安装"
+          sudo apt-get update -qq             -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources"             -o Dir::Etc::sourceparts="-"             -o APT::Get::List-Cleanup="0"
           sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
       - name: 恢复 pip 缓存
         uses: actions/cache@v4
