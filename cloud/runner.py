@@ -3810,8 +3810,17 @@ def do_shard(args) -> int:
         # 合理性护栏：实测值必须在 0.02~3.0 秒/图之间，否则视为异常数据不用
         #   （0.02 = 全命中量级，3.0 = 极慢机器上限）
         if _eff_measured is not None and 0.02 <= _eff_measured <= 3.0:
+            # ⚠ 2026-12-12：上一轮的实测值可能来自更冷的一档（12:00 新期首采），
+            #   拿到更热的 15:00 用会过度悲观 → 误截断 → aocai 悄悄丢帖还标 success。
+            #   只允许它比「已验证不会误截断的基线」更乐观（见 budget.EFFECTIVE_BASELINE）。
+            _eff_raw = _eff_measured
+            _eff_measured = _budget.cap_measured_effective(source, _eff_measured)
+            _cap_note = (
+                f"（实测 {_eff_raw:.3f} 高于基线 {_budget.EFFECTIVE_BASELINE[source]:.2f} → 按基线算）"
+                if _eff_measured < _eff_raw else ""
+            )
             log(
-                f"[shard] 使用实测每图成本 {_eff_measured:.3f} 秒（来源：{_eff_src}）"
+                f"[shard] 使用实测每图成本 {_eff_measured:.3f} 秒（来源：{_eff_src}）{_cap_note}"
                 f"替代公式估算 {budget_est.get('effective', 0.0):.3f} 秒"
             )
             budget_est["effective_estimated"] = budget_est.get("effective", 0.0)

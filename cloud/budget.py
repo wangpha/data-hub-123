@@ -88,6 +88,34 @@ HIT_RATE_HISTORY: float = 0.35
 #: 超时的帖会被下一档/merge 补回，不会静默丢。
 USABLE_RATIO: float = 1.0
 
+#: 已验证「不会误截断」的每图成本基线（秒/图）。实测值只在**比基线更乐观**时采用。
+#:
+#: ## 2026-12-12 依据（run 48759413034 / 48784529254 / 48806926471 实测）
+#: 分片容量 = 1800 秒 ÷ 每图成本。merge 每档把「上一轮实测中位」落盘，下一档直接沿用。
+#: 但 12:00 是一天里最冷的一档（新期首采 aocai 命中率 15~24%、0.43 秒/图），
+#: 这个值拿到 15:00 用会把容量压到 4200~4600 图，而 15:00 最大片上界是 3700~4200 图。
+#: 一旦截断：merge 只汇总不补图，aocai 防线2 又是「声明 0 张」查不出来
+#: → 帖子被悄悄推到下一档，整轮仍标 success（12-11 18:00 实测这样丢了 328 帖）。
+#:
+#: 截断在当前流程里没有任何好处，所以容量没有理由比基线更悲观。
+#: 基线 = 各源历史最大分片的偏保守实测成本：
+#:   dahkg 0.40（最大片 3028 图，实测 0.19~0.48）→ 容量 4500
+#:   aocai 0.22（最大片 5801 图，实测 0.04~0.16）→ 容量 8181
+#:   tuku  0.50（最大片 1844 图，实测 0.12~0.43）→ 容量 3600
+EFFECTIVE_BASELINE: dict[str, float] = {
+    "dahkg": 0.40,
+    "aocai": 0.22,
+    "tuku": 0.50,
+}
+
+
+def cap_measured_effective(source: str, measured: float) -> float:
+    """实测每图成本不得超过该源的基线（只允许比基线更乐观）。"""
+    base = EFFECTIVE_BASELINE.get(source)
+    if base is None:
+        return float(measured)
+    return min(float(measured), float(base))
+
 #: GitHub runner 池 CPU → **端到端秒/次**（2026-11-19 run 44358492008 的 20 片实测中位）
 RUNNER_CPU_E2E_SECONDS: dict[str, float] = {
     "AMD EPYC 7763": 1.040,       # 5 片：1.018/1.043/1.055/1.202/1.275

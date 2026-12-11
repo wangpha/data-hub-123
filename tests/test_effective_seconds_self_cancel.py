@@ -181,3 +181,40 @@ def test_measured_value_requires_large_sample():
     assert "本轮无足够大的实测样本" in src, (
         "样本不足时必须如实记录，不能静默跳过（否则下一轮不知道为什么退回公式）"
     )
+
+
+def test_measured_cost_never_more_pessimistic_than_baseline():
+    """上一轮实测每图成本只能比基线更乐观，不能更悲观。
+
+    ## 为什么（2026-12-12，按「容量估算必须按数据量上界验」核出来的）
+
+    12:00 是一天里最冷的一档（新期首采 aocai 命中率 15~24%，0.43 秒/图），
+    它的实测中位会被 15:00 直接沿用 → 容量 1800/0.43 = 4186 图；
+    而 15:00 最大片上界 = 3246 × 1.3 = 4220 图 → 截断。
+    aocai 防线2 是「声明 0 张」查不出缺图 → 帖子悄悄推到下一档，整轮仍 success
+    （12-11 18:00 run 48759413034 就这样丢了 328 帖）。
+
+    截断在 summary 模式下没有任何好处（merge 不补图），所以容量不该比基线悲观。
+    """
+    b = _load_budget()
+    base = b.EFFECTIVE_BASELINE["aocai"]
+    assert b.cap_measured_effective("aocai", 0.43) == pytest.approx(base), (
+        "冷档实测值高于基线时必须压回基线"
+    )
+    assert b.cap_measured_effective("aocai", 0.06) == pytest.approx(0.06), (
+        "热档实测值低于基线时必须原样保留（更乐观 = 更不会误截断）"
+    )
+    assert b.cap_measured_effective("unknown-source", 0.9) == pytest.approx(0.9), (
+        "没有基线的源不应改动实测值"
+    )
+    # 基线容量必须覆盖各源历史最大分片再上浮 15%
+    #   （12-11 实测最大片：dahkg 3028 / aocai 5801 / tuku 1844 图）
+    for src, max_shard in (("dahkg", 3028), ("aocai", 5801), ("tuku", 1844)):
+        cap = int(1800 / b.EFFECTIVE_BASELINE[src])
+        assert cap > max_shard * 1.15, (
+            f"{src} 基线容量 {cap} 图必须大于最大片上界 {max_shard * 1.15:.0f} 图"
+        )
+    runner = (_REPO / "cloud" / "runner.py").read_text(encoding="utf-8")
+    assert "cap_measured_effective(source, _eff_measured)" in runner, (
+        "分片采用实测每图成本前必须经过基线上限"
+    )
