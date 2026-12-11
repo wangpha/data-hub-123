@@ -476,11 +476,15 @@ jobs:
             #   本 run 的 GITHUB_REPOSITORY 是当前名，正常不会触发；
             #   但兜底一次成本为零，避免下次改名时重演闹钟那种静默失效。
             #
-            # ⚠ 2026-12-11 根因修复（run 48760745314 实测：18:08 兜底 schedule run
-            #   与 18:00 闹钟 run 并发 → 两轮同时打源站 → 兜底轮 150 张回复图
-            #   `<empty>` → 防线2「能下到却没下 150」→ 整轮 failure）：
+            # ⚠ 2026-12-11 根因修复（run 48760745314，18:08 兜底 schedule run 与 18:00
+            #   闹钟 run 48759413034 同档并发）：重复 run 的 18 个分片 18:13:11 入队，
+            #   抢占 20 个并发位；主 run 的「合并 aocai / 合并 tuku」18:13:53 才入队，
+            #   排队 94s / 87s 才开跑（无重复的 12:00 档只需 2~3s）。
+            #   ⚠ 更正：该重复轮自己的 150 张图 `<empty>` 是**容量截断**（32 帖）造成，
+            #     与并发无关，已由容量估算修复解决；这里要解决的是「抢并发位拖慢主 run」。
             #   这里记录每个在跑 run 的启动时刻，供下面判断它是不是「本档已经跑着的那个」。
             _RUN_STARTS=""
+            _RUN_STARTS_CN=""
             for _row in $(curl -sS -L --max-time 30 \
                   -H "Authorization: Bearer $GH_TOKEN" \
                   -H "Accept: application/vnd.github+json" \
@@ -502,10 +506,11 @@ jobs:
                 _re=$(date -d "$_created" +%s 2>/dev/null || echo 0)
                 if [ "${_re:-0}" -gt 0 ]; then
                   _RUN_STARTS="$_RUN_STARTS $_re"
+                  _RUN_STARTS_CN="$_RUN_STARTS_CN $(TZ=Asia/Shanghai date -d "@$_re" '+%H:%M:%S')"
                 fi
               fi
             done
-            echo "在跑的 run 数（除自己）= ${RUNNING}"
+            echo "在跑的 run 数（除自己）= ${RUNNING}${_RUN_STARTS_CN:+（启动时刻$_RUN_STARTS_CN）}"
             # ⚠ 2026-11-27 根因修复（run 45978393417 实测：18:00 档整轮被跳过、该档无数据）：
             #
             #   原逻辑：只要有别的 run 在跑就 `exit 0` 跳过整轮。
@@ -517,8 +522,9 @@ jobs:
             #   这是「防重复」与「档位必须跑」的设计冲突。
             #   判据：如果**当前时间正好命中五档窗口**，档位是不可跳过的 ——
             #         重复跑一轮的代价（几十个 job、几分钟）远小于丢一整档的数据。
-            #         所以窗口内即使有 run 在跑，也放行（两个 run 并行是安全的：
-            #         数据仓 push 有 retry，分片互不冲突）。
+            #         所以窗口内即使有 run 在跑，也放行。
+            #         （原注释写「两个 run 并行是安全的」—— 对数据而言成立，实测无 429/限流；
+            #           但会抢并发位：重复轮的分片排在主 run 的合并前面，合并多等 ~90s。）
             #   非窗口时间（如 schedule 抖动触发）才按原逻辑跳过。
             _IN_SLOT_WINDOW=0
             _NOW_M_TMP=$(( 10#$(TZ=Asia/Shanghai date +%H) * 60 + 10#$(TZ=Asia/Shanghai date +%M) ))
@@ -536,14 +542,24 @@ jobs:
               echo "⚠ 查不到在跑 run（API 失败），按无并发继续"
             elif [ "$RUNNING" -gt 0 ]; then
               # ⚠ 2026-12-11 根因修复：区分「本档已经在跑」和「上一档/手动 run 还没跑完」。
-              #   前者必须跳过（否则两轮同时打源站，实测 150 张回复图 `<empty>`）；
+              #   前者必须跳过（重复 run 的分片会排在主 run 的合并前面抢并发位，
+              #   实测主 run 的合并多等 94s / 87s）；
               #   后者必须放行（2026-11-27 实测：17:59 的 run 还没跑完，18:00 档被跳过 → 整档无数据）。
-              #   判据是事实：在跑 run 的启动时刻是否 ≥ 本档开始时刻（容差 30 秒）。
+              #   判据是事实：在跑 run 的启动时刻是否 ≥ 本档开始时刻。
+              #
+              # ⚠ 2026-12-12 更正：首版用「现在时刻 − 已过分钟」倒推本档起点，
+              #   结果带着当前的秒数（18:08:43 判定 → 倒推出 18:00:43），
+              #   再减 30 秒容差 = 18:00:13，而闹钟 run 是 18:00:05 创建的
+              #   → 被判成「早于本档」→ 照样放行，等于没修。
+              #   现在用「北京时间当天已过秒数」直接算，纯整数、不带秒数误差、无容差。
               _SAME_SLOT=0
               if [ "$_IN_SLOT_WINDOW" = "1" ] && [ -n "${_MATCHED_SM:-}" ]; then
-                _slot_epoch=$(( $(date +%s) - (_NOW_M_TMP - _MATCHED_SM) * 60 ))
+                _now_e=$(date +%s)
+                _day_secs=$(( (_now_e + 28800) % 86400 ))    # 北京时间当天已过秒数（UTC+8，无夏令时）
+                _slot_epoch=$(( _now_e - (_day_secs - _MATCHED_SM * 60) ))
+                echo "本档起点 $(TZ=Asia/Shanghai date -d "@$_slot_epoch" '+%H:%M:%S')；在跑 run 启动时刻 ≥ 本档起点的，算本档自己的 run"
                 for _rs in $_RUN_STARTS; do
-                  if [ "$_rs" -ge $(( _slot_epoch - 30 )) ]; then
+                  if [ "$_rs" -ge "$_slot_epoch" ]; then
                     _SAME_SLOT=1
                     break
                   fi
@@ -552,7 +568,7 @@ jobs:
               if [ "$_IN_SLOT_WINDOW" = "1" ] && [ "$_SAME_SLOT" = "0" ]; then
                 echo "⚠ 有 $RUNNING 个 run 在跑，但都早于本档开始 → **仍然放行**（档位不可跳过）"
               elif [ "$_IN_SLOT_WINDOW" = "1" ]; then
-                echo "⏭ 本档已有 run 在跑（启动时间 ≥ 档位开始）→ 跳过本轮，避免两轮同时采集打爆源站"
+                echo "⏭ 本档已有 run 在跑（启动时间 ≥ 档位开始）→ 跳过本轮（重复 run 会抢并发位、排在主 run 的合并前面）"
                 echo "should_run=0" >> "$GITHUB_OUTPUT"
                 echo "slot=same-slot-running" >> "$GITHUB_OUTPUT"
                 exit 0
