@@ -2986,9 +2986,11 @@ jobs:
             #     [plan] 权重按缓存命中率打折：缓存池 0 条 / 全量 7284 图 → 估算命中率 0%
             #     [plan] 片数够用：全片预估 460.5 分钟 ÷ 14 片 = 每片 32.9 分钟（预算 22.5 分钟）
             #   → 分片截断 582 张图、859 张状态 `<empty>`、18:00 档两片 SIGTERM。
+            #   ⚠ 2026-12-11：`effective_$S.json` 也必须提交（实测每图成本），
+            #     否则和 hitrate 一样被漏 → 下一轮分片仍用会自我抵消的公式估算。
             for pat in "user_shard_$S.json" "snapshot_$S"_*.json "hashsnapshot_$S"_*.json \
                        "imagecost_$S.json" "pending_$S.json" "current_period_$S.json" \
-                       "hitrate_$S.json"; do
+                       "hitrate_$S.json" "effective_$S.json"; do
               for f in $D/$pat; do
                 [ -f "$f" ] || continue
                 cp -f "$f" "$SRC_STATE/" && n=$((n+1))

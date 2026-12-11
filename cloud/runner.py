@@ -1130,6 +1130,27 @@ def do_plan(args) -> int:
             #   修法：把 plan 读到的实测命中率随 plan json 传给分片（同一份 artifact）。
             plan["measuredHitRate"] = round(float(_est_hit), 4)
             plan["measuredHitRateSource"] = _hit_source
+            # ⚠ 2026-12-11 根因修复（公式估算与实测差 6.7 倍 → 大量截断）：
+            #   `estimate_effective_seconds` 在 raw_rate >= hist 时**数学上恒等于 e2e**
+            #   （miss_cost 由 hist 反推、effective 又用 hist 加权，同一个 hist 抵消）。
+            #   实测 run 48790975642：公式估 0.593 秒/图，实际 0.089 秒/图。
+            #   所以 plan 也把上一轮的**实测每图成本**传给分片，分片优先用它。
+            try:
+                _eff_prev = _guard.load_json(
+                    _resolve_state_dir(args, work) / f"effective_{source}.json", {}
+                )
+                if isinstance(_eff_prev, dict) and _eff_prev.get("effectiveSec") is not None:
+                    _eff_v = float(_eff_prev["effectiveSec"])
+                    if 0.02 <= _eff_v <= 3.0:
+                        plan["measuredEffectiveSec"] = round(_eff_v, 4)
+                        log(
+                            f"[plan] 实测每图成本（上轮）{_eff_v:.3f} 秒/图"
+                            f"（区间 {(_eff_prev.get('range') or ['?','?'])[0]}~"
+                            f"{(_eff_prev.get('range') or ['?','?'])[-1]}，"
+                            f"{_eff_prev.get('samples')} 片）→ 传给分片用于容量估算"
+                        )
+            except (TypeError, ValueError, OSError):
+                pass
             log(
                 f"[plan] 权重按缓存命中率打折：缓存池 {_pool_size} 条 / 全量 {_total_imgs_all} 图"
                 f" → 估算命中率 {_est_hit * 100:.0f}%（来源：{_hit_source}）"
@@ -3405,7 +3426,11 @@ def _summarize_shards(work: Path, source: str, log) -> dict:
 
     stats = {"total": 0, "withItems": 0, "empty": 0, "failed": 0, "details": [],
              "ocrHitRates": [], "ocrCacheHit": 0, "ocrCacheMiss": 0,
-             "ocrEffectiveSecs": [], "plannedImages": 0}
+             "ocrEffectiveSecs": [], "plannedImages": 0,
+             # ⚠ 2026-12-11：实测每图成本（本片总耗时 ÷ 本片图数），与
+             #   `ocrEffectiveSecs`（公式估算）分开收集 —— 估算在
+             #   raw_rate>=hist 时恒等于 e2e，命中率参数被抵消（实测差 6.7 倍）。
+             "ocrEffectiveMeasureds": []}
     for path in Path(work).rglob(f"shard_{source}_*.json"):
         try:
             data = _json.loads(path.read_text(encoding="utf-8"))
@@ -3432,6 +3457,16 @@ def _summarize_shards(work: Path, source: str, log) -> dict:
             stats["plannedImages"] += int(data.get("plannedImages") or 0)
             if data.get("ocrEffectiveSec"):
                 stats["ocrEffectiveSecs"].append(float(data["ocrEffectiveSec"]))
+            # ⚠ 2026-12-11：收集**实测**每图成本（本片总耗时 ÷ 本片图数），
+            #   供 merge 落盘 effective_<源>.json → 下一轮分片预算直接用。
+            #   （`ocrEffectiveSec` 是公式估算值，在 raw_rate>=hist 时恒等于 e2e，
+            #     命中率参数被抵消，实测已证与真实成本差 6.7 倍。）
+            _eff_m = data.get("ocrEffectiveSecMeasured")
+            if _eff_m:
+                try:
+                    stats["ocrEffectiveMeasureds"].append(float(_eff_m))
+                except (TypeError, ValueError):
+                    pass
 
     if stats["ocrHitRates"]:
         hrs = sorted(stats["ocrHitRates"])
@@ -3727,6 +3762,48 @@ def do_shard(args) -> int:
         budget_est["hit_rate_measured"] = _hr_measured
         budget_est["cached"] = cached
         budget_est["total_images"] = total_imgs
+        # ⚠ 2026-12-11 根因修复（估算与实测脱节 6.7 倍 → 大量截断 → 整档 failure）：
+        #   `estimate_effective_seconds` 的公式在 `raw_rate >= hist` 时
+        #   **数学上恒等于 e2e**（miss_cost 由 hist 反推，effective 又用 hist 加权，
+        #   同一个 hist 抵消了）—— 命中率参数完全失效。
+        #   实测（run 48790975642 分片 dahkg#6）：估算 0.593 秒/图 vs 实测 0.089 秒/图。
+        #
+        #   所以：**有上一轮的实测每图成本时，直接用它，不再走公式**。
+        #   实测值来自分片 json 的 `ocrEffectiveSecMeasured`（本片总耗时 ÷ 本片图数），
+        #   merge 取各片中位后落盘 `state/effective_<源>.json`，或从 plan 传下来。
+        _eff_measured = None
+        try:
+            _eff_from_plan = plan.get("measuredEffectiveSec")
+            if _eff_from_plan is not None:
+                _eff_measured = float(_eff_from_plan)
+                _eff_src = "plan"
+            else:
+                _eff_data = _guard.load_json(
+                    _resolve_state_dir(args, work) / f"effective_{source}.json", {}
+                )
+                if isinstance(_eff_data, dict) and _eff_data.get("effectiveSec") is not None:
+                    _eff_measured = float(_eff_data["effectiveSec"])
+                    _eff_src = "state"
+                else:
+                    _eff_src = ""
+        except (TypeError, ValueError, OSError):
+            _eff_measured = None
+            _eff_src = ""
+        # 合理性护栏：实测值必须在 0.02~3.0 秒/图之间，否则视为异常数据不用
+        #   （0.02 = 全命中量级，3.0 = 极慢机器上限）
+        if _eff_measured is not None and 0.02 <= _eff_measured <= 3.0:
+            log(
+                f"[shard] 使用实测每图成本 {_eff_measured:.3f} 秒（来源：{_eff_src}）"
+                f"替代公式估算 {budget_est.get('effective', 0.0):.3f} 秒"
+            )
+            budget_est["effective_estimated"] = budget_est.get("effective", 0.0)
+            budget_est["effective"] = _eff_measured
+            budget_est["effectiveSource"] = _eff_src
+        elif _eff_measured is not None:
+            log(
+                f"[shard] ⚠ 实测每图成本 {_eff_measured:.3f} 秒超出合理区间"
+                f"（0.02~3.0）→ 弃用，仍用公式估算"
+            )
         shard_to, merge_to = _budget.timeouts_from_env()
         budget_dec = _budget.decide_transfer(
             total_imgs, budget_est["effective"],
@@ -4047,6 +4124,22 @@ def do_shard(args) -> int:
             "ocrEffectiveSec": round(budget_est.get("effective", 0.0), 4),
             "ocrMissCostSec": round(budget_est.get("miss_cost", 0.0), 4),
             "ocrE2eSec": round(budget_est.get("e2e_history", 0.0), 4),
+            # ⚠ 2026-12-11 根因修复（容量估算与实测脱节 6.7 倍 → 大量截断）：
+            #   上面 `ocrEffectiveSec` 存的是**估算值**，下一轮 merge 又把它当历史用
+            #   → 估算误差会自我固化。实测（run 48790975642 分片 dahkg#6）：
+            #     估算 3045 图 × 0.593 秒 = 52.8 分钟
+            #     实测 3045 图 / 4.5 分钟 = **0.089 秒/图**（OCR 全部缓存命中）
+            #     误差 6.7 倍 → 容量被低估 6.7 倍 → 大量帖被截断交 merge
+            #     → merge 不下载图片 → 那些帖的图全 `<empty>` → 整档 failure
+            #
+            #   现在额外上报**实测**：本片总耗时 ÷ 本片计划图数。
+            #   这是唯一可信的「每图真实成本」，供下一轮预算直接用。
+            #   ⚠ 分母用 `budget_est["total_images"]`（本片被分配的图数），
+            #     与 `run_seconds`（本片真实墙钟）同属「本片」，量纲一致。
+            "ocrEffectiveSecMeasured": (
+                round(run_seconds / max(1, int(budget_est.get("total_images") or 0)), 4)
+                if run_seconds > 0 else 0.0
+            ),
             "budgetTransfer": budget_dec.get("transfer", 0),
             "budgetShortfall": budget_dec.get("shortfall", 0),
             "plannedImages": budget_est.get("total_images", 0),
@@ -5722,6 +5815,39 @@ def do_merge_summary(args) -> int:
             )
         except Exception as _exc:  # noqa: BLE001
             log(f"[merge-summary] ⚠ 写命中率基线失败（不影响产物）：{type(_exc).__name__}: {_exc}")
+    # ⚠ 2026-12-11 根因修复（容量估算与实测脱节 6.7 倍 → 大量截断 → 整档 failure）：
+    #   把各片上报的**实测每图成本**（`ocrEffectiveSecMeasured` = 本片总耗时 ÷ 本片图数）
+    #   取中位后落盘，供下一轮分片预算直接用，不再走会自我抵消的公式。
+    #   实测（run 48790975642）：公式估 0.593 秒/图，实际 0.089 秒/图 → 差 6.7 倍
+    #   → 容量被低估 6.7 倍 → 136 帖被截断交 merge → merge 不下载图 → 图全 `<empty>`。
+    try:
+        _effs = [
+            float(v) for v in ((_shard_stats or {}).get("ocrEffectiveMeasureds") or [])
+            if isinstance(v, (int, float)) and 0.02 <= float(v) <= 3.0
+        ]
+        if _effs:
+            _effs.sort()
+            _eff_med = _effs[len(_effs) // 2]
+            _guard.save_json(
+                _resolve_state_dir(args, work) / f"effective_{source}.json",
+                {
+                    "_period": period,
+                    "_updatedAt": _beijing_now_iso(),
+                    "_note": "本轮各分片实测每图成本（本片总耗时/本片图数）中位数，"
+                             "供下一轮分片预算直接使用（替代会自我抵消的公式估算）",
+                    "_writtenBy": "do_merge_summary",
+                    "effectiveSec": round(_eff_med, 4),
+                    "samples": len(_effs),
+                    "range": [round(_effs[0], 4), round(_effs[-1], 4)],
+                },
+            )
+            log(
+                f"[merge-summary] 已落盘实测每图成本 effective_{source}.json："
+                f"{_eff_med:.3f} 秒/图（{len(_effs)} 片，区间 "
+                f"{_effs[0]:.3f}~{_effs[-1]:.3f}，供下一轮预算）"
+            )
+    except Exception as _exc:  # noqa: BLE001
+        log(f"[merge-summary] ⚠ 写实测每图成本失败（不影响产物）：{type(_exc).__name__}: {_exc}")
     _guard.save_json(out_dir / "run_meta.json", meta)
     log(f"[merge-summary] 已知差异标注：{known_diff}")
 
