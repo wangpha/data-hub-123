@@ -151,14 +151,35 @@ def test_single_author_shard_is_never_emptied():
     assert moves == [] and new_groups[0] == ["only"]
 
 
+def test_noop_without_measured_hit_rate():
+    """没有实测命中率就估不准负担：一个都不搬（不许拿假设值当实测值用）。"""
+    groups, images = _18oclock()
+    new_groups, moves = runner._level_heavy_shards(groups, images, 0.0)
+    assert moves == [] and new_groups == groups
+
+
 def test_higher_hit_assumption_never_moves_more():
-    """现有图命中越高，搬动越不划算（被搬的图要全部冷识别）→ 搬动的图数单调不增。"""
+    """现有图命中越高，重片越轻、搬动越不划算（被搬的图要全部冷识别）→ 搬动的图数单调不增。"""
     groups, images = _18oclock()
     moved = [
         sum(m[3] for m in runner._level_heavy_shards([list(g) for g in groups], dict(images), h)[1])
-        for h in (0.0, 0.5, 0.8, 0.9, 0.95)
+        for h in (0.3, 0.5, 0.8, 0.9, 0.95)
     ]
     assert moved == sorted(moved, reverse=True), moved
+    assert moved[0] > moved[-1], "命中率假设必须有实际影响（否则等于写死）"
+
+
+def test_warm_slot_does_not_ship_cold_images_around():
+    """命中率 96% 的档位：重片自己只有几十张要新识别，这时把上百张图冷搬给别人只会更慢。"""
+    groups = [["a"], ["b"], ["c"], ["heavy1", "heavy2", "s1", "s2"]]
+    images = {"a": 1000, "b": 1000, "c": 1000, "heavy1": 600, "heavy2": 600, "s1": 100, "s2": 100}
+    new_groups, moves = runner._level_heavy_shards(groups, images, 0.95)
+    real_before = 0.04 * 1400                                   # 重片真实要新识别 56 张
+    for i, g in enumerate(new_groups):
+        cold = sum(images[u] for u, _, dst, _ in moves if dst == i)
+        assert 0.04 * sum(images[u] for u in g) + cold <= real_before, (
+            f"接收片 #{i} 冷识别 {cold} 张后比重片原来还慢"
+        )
 
 
 # ---------------------------------------------------------------- 随机场景下的不变量
@@ -173,7 +194,7 @@ def test_random_ensembles_keep_invariants():
             groups[i % n].append(u)                      # 保证每片非空
         images = {u: rng.choice([0, 5, 20, 60, 120, 300, 700]) for u in authors}
         hit = rng.choice([0.0, 0.3, 0.8, 0.95])
-        warm = 100 - round(max(runner._LEVEL_MIN_HIT, min(0.95, hit)) * 100)
+        warm = 100 - round(min(0.95, hit) * 100)
 
         def model(gs, moved=()):
             return [sum((100 if u in moved else warm) * images[u] for u in g) for g in gs]

@@ -1463,7 +1463,7 @@ def do_plan(args) -> int:
             log(
                 f"[plan] 超载片再均衡：{len(_final)} 个作者换片（整作者搬，共 "
                 f"{sum(v[2] for v in _final.values())} 图；每次搬动都让最重片的估算负担下降，"
-                f"估算时现有图按至少 {_LEVEL_MIN_HIT:.0%} 命中缓存算）"
+                f"估算时现有图按上一档实测命中率 {min(0.95, _level_hit):.0%} 命中缓存算）"
             )
             log(f"[plan]   各片图数 {_was}")
             log(f"[plan]           → {_now}")
@@ -2114,8 +2114,6 @@ def _group_by_user(
     return groups, mapping
 
 
-# 再均衡时假设「现有图至少这么高的比例命中缓存」。取得偏高只会让搬动更保守（见下）。
-_LEVEL_MIN_HIT = 0.80
 # 一次搬动至少要让「最慢片的新识别张数估计」降这么多（单位：1/100 张），否则不搬。
 _LEVEL_MIN_GAIN = 500
 
@@ -2149,7 +2147,10 @@ def _level_heavy_shards(
 
     · 每次搬动都让最重片更轻 → 本轮最慢片不会因为再均衡变慢（含被搬图的冷识别成本）
     · 搬的是整个作者 → 台账落盘后它固定在新片，下一档起它的图在新片命中缓存
-    · 命中率取偏高是安全的：偏高 → 留在原片的图算得更便宜 → 搬得更少
+    · 命中率用**上一档的实测值**（调用方传入）。同一期内缓存只增不减，它不会比本档的
+      真实命中率高出多少；而把命中率估低（比如一律按 80% 算）会让重片显得比实际重、
+      搬得过多 —— 命中率 96% 的档位里，接收片冷识别被搬的图反而比重片原来更慢。
+      没有实测值（≤0）→ 估不准就不搬。
     · 搬不动的（放进去会让接收片超过当前最重片）就留下，不硬搬
 
     返回 (新分组, 搬动列表[(作者, 原片, 新片, 图数)])。
@@ -2157,9 +2158,9 @@ def _level_heavy_shards(
     n = len(user_groups)
     groups = [list(g) for g in user_groups]
     moves: list[tuple[str, int, int, int]] = []
-    if n < 2 or not any(int(v or 0) > 0 for v in user_images.values()):
+    hit = min(0.95, float(hit_discount or 0.0))
+    if n < 2 or hit <= 0.0 or not any(int(v or 0) > 0 for v in user_images.values()):
         return groups, moves
-    hit = max(_LEVEL_MIN_HIT, min(0.95, float(hit_discount or 0.0)))
     warm = 100 - round(hit * 100)        # 留在原片的图，每张折算的新识别量
     images = {u: max(0, int(user_images.get(u, 0))) for g in groups for u in g}
     cost: dict[str, int] = {u: warm for g in groups for u in g}   # 每个作者每张图当前的折算量
