@@ -36,8 +36,9 @@ _CRAWL = _REPO / ".github" / "workflows" / "crawl.yml"
 _ALARM = _REPO / ".github" / "workflows" / "alarm.yml"
 _PUBLISH = _REPO / "cloud" / "publish_store.py"
 
-_EXPECTED = ("12:00", "15:00", "18:00", "19:50", "20:35")
-_EXPECTED_MIN = (720, 900, 1080, 1190, 1235)
+#: 六档：五个采集档 + 21:55 封盘档（2026-12-13 加，补末档扫描之后到封盘之间的帖子；锁定台账期号）
+_EXPECTED = ("12:00", "15:00", "18:00", "19:50", "20:35", "21:55")
+_EXPECTED_MIN = (720, 900, 1080, 1190, 1235, 1315)
 
 
 def _slots_from_workflow(path: Path) -> tuple[str, ...]:
@@ -110,7 +111,7 @@ def test_shell_derivation_actually_runs():
     """
     script = r'''
 set -u
-SLOTS_NAME="${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:35}"
+SLOTS_NAME="${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:35 21:55}"
 SLOTS_MIN=""
 for _sn in $SLOTS_NAME; do
   _sh=${_sn%%:*}; _sm2=${_sn##*:}
@@ -152,7 +153,7 @@ def test_gate_window_matches_expected():
     """gate 的窗口判定必须对每个档位边界给出正确结果（含边界值）。"""
     script = r'''
 set -u
-SLOTS_NAME="${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:35}"
+SLOTS_NAME="${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:35 21:55}"
 hit() {
   local NOW_M_TMP=$1
   for _sn2 in $SLOTS_NAME; do
@@ -164,7 +165,7 @@ hit() {
   done
   echo "$NOW_M_TMP:-"; return 1
 }
-for t in 719 720 749 750 1189 1190 1219 1220 1234 1235 1264 1265; do hit "$t" || true; done
+for t in 719 720 749 750 1189 1190 1219 1220 1234 1235 1264 1265 1314 1315 1344 1345; do hit "$t" || true; done
 '''
     r = subprocess.run(
         ["bash", "-c", script],
@@ -180,6 +181,7 @@ for t in 719 720 749 750 1189 1190 1219 1220 1234 1235 1264 1265; do hit "$t" ||
         719: "-", 720: "12:00", 749: "12:00", 750: "-",
         1189: "-", 1190: "19:50", 1219: "19:50", 1220: "-",
         1234: "-", 1235: "20:35", 1264: "20:35", 1265: "-",
+        1314: "-", 1315: "21:55", 1344: "21:55", 1345: "-",
     }
     assert got == expect, f"窗口判定不符：{got}"
 
@@ -240,9 +242,11 @@ def test_publish_accepts_new_slot_end_to_end(tmp_path):
     slots, _, _logs = _run("manual", "manual", env)
     assert slots == [], f"manual 不应写入，实际 {slots}"
 
-    # ⑤ 20:35（末档）正常写入
+    # ⑤ 20:35 正常写入；21:55（封盘档，最后一档）也正常写入
     slots, _, _logs = _run("last", "20:35", env)
     assert slots == ["20:35"], f"20:35 应写入，实际 {slots}"
+    slots, _, _logs = _run("close", "21:55", env)
+    assert slots == ["21:55"], f"21:55 应写入，实际 {slots}"
 
     # ⑥ 未设 env 时的兜底白名单也必须认 19:50
     slots, _, _logs = _run("noenv", "19:50", None)

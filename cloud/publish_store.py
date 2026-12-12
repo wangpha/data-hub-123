@@ -183,7 +183,7 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "") -> dict:
     if _slots_env:
         _SLOT_WHITELIST = tuple(s for s in _slots_env.split() if s)
     else:
-        _SLOT_WHITELIST = ("12:00", "15:00", "18:00", "19:50", "20:35")
+        _SLOT_WHITELIST = ("12:00", "15:00", "18:00", "19:50", "20:35", "21:55")
     # ② 治理存量：清掉历史混入的非五档条目
     _before_clean = len(_slot_list)
     _slot_list = [s for s in _slot_list if str(s) in _SLOT_WHITELIST]

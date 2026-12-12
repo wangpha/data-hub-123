@@ -6590,7 +6590,7 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--slot", default="",
-        help="档位（12:00/15:00/18:00/19:50/20:35），用于 PERIOD_LOCK_POLICY；空=不锁",
+        help="档位（12:00/15:00/18:00/19:50/20:35/21:55），用于 PERIOD_LOCK_POLICY（21:55 封盘档锁台账期号）；空=不锁",
     )
     parser.add_argument(
         "--period", type=int, default=0,
