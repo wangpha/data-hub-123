@@ -1032,6 +1032,8 @@ def do_plan(args) -> int:
     hist_cost = _load_image_cost(state_dir, source)
     hist_period = int((hist_cost.get("_period") or 0)) if isinstance(hist_cost, dict) else 0
     use_hist = bool(hist_cost) and (hist_period in (0, period, display))
+    # 再均衡用的缓存命中率：只有预抓分支能估出来（见下）；取不到就按 0（函数里有保守下限）
+    _level_hit = 0.0
 
     # ⚠ 2026-11-24 根因修复（run 45229710099 实测：tuku 1 片时 merge 缺 3 帖）
     #   原条件 `shard_n > 1` → 1 片时不生成 shardPlan
@@ -1134,6 +1136,7 @@ def do_plan(args) -> int:
             #   修法：把 plan 读到的实测命中率随 plan json 传给分片（同一份 artifact）。
             plan["measuredHitRate"] = round(float(_est_hit), 4)
             plan["measuredHitRateSource"] = _hit_source
+            _level_hit = float(_est_hit)
             # ⚠ 2026-12-11 根因修复（公式估算与实测差 6.7 倍 → 大量截断）：
             #   `estimate_effective_seconds` 在 raw_rate >= hist 时**数学上恒等于 e2e**
             #   （miss_cost 由 hist 反推、effective 又用 hist 加权，同一个 hist 抵消）。
@@ -1258,6 +1261,24 @@ def do_plan(args) -> int:
             uid = sender_of_aid.get(aid) or ""
             user_weights[uid] = user_weights.get(uid, 0) + max(1, weights.get(aid, 1))
             aid_by_user.setdefault(uid, []).append(aid)
+        # 每作者的图数（再均衡按图数算：耗时由新识别张数决定，见 _level_heavy_shards）
+        aid_images: dict[int, int] = {}
+        for aid in union_ids:
+            _pf_imgs = ((prefetched or {}).get(aid) or {}).get("imgCount")
+            _hist = hist_cost.get(str(aid)) if isinstance(hist_cost, dict) else None
+            _raw_imgs = (
+                _pf_imgs if _pf_imgs is not None
+                else (_hist.get("count") if isinstance(_hist, dict)
+                      else (union_meta.get(str(aid)) or {}).get("imgTotal"))
+            )
+            try:
+                aid_images[aid] = max(0, int(_raw_imgs or 0))
+            except (TypeError, ValueError):
+                aid_images[aid] = 0
+        user_images: dict[str, int] = {}
+        for aid in union_ids:
+            uid = sender_of_aid.get(aid) or ""
+            user_images[uid] = user_images.get(uid, 0) + aid_images.get(aid, 0)
 
         prev_map = _load_user_shard(state_dir, source)
         prev_period = int((_guard.load_json(_user_shard_path(state_dir, source), {}) or {}).get("period") or 0)
@@ -1421,6 +1442,34 @@ def do_plan(args) -> int:
                 log(f"[plan] ⚠ 片数重算失败（沿用 {shard_n}）：{type(_exc).__name__}: {_exc}")
 
         user_groups, user_to_shard = _group_by_user(user_weights, shard_n, prev=prev_map)
+
+        # ⚠ 2026-12-12：超载片有界再均衡 —— 「老作者留原片」让重片永远没人分担
+        #   （12-11 18:00 档 dahkg#6 2015 图 / 1066s，其余片 369~773s）。
+        #   整作者搬，且每次搬动都必须让最重片更轻（含被搬图在接收片的冷识别成本），
+        #   详见 _level_heavy_shards。搬完再走下面三条断言。
+        _leveled, _moves = _level_heavy_shards(user_groups, user_images, _level_hit)
+        if _moves:
+            _final: dict[str, tuple[int, int, int]] = {}
+            for _u, _a, _b, _x in _moves:
+                _start = _final.get(_u)
+                _final[_u] = (_start[0] if _start else _a, _b, _x)
+            for _u, (_a, _b, _x) in _final.items():
+                user_to_shard[_u] = _b
+
+            def _shard_imgs(groups: list[list[str]]) -> list[int]:
+                return [sum(int(user_images.get(u, 0)) for u in g) for g in groups]
+
+            _was, _now = _shard_imgs(user_groups), _shard_imgs(_leveled)
+            log(
+                f"[plan] 超载片再均衡：{len(_final)} 个作者换片（整作者搬，共 "
+                f"{sum(v[2] for v in _final.values())} 图；每次搬动都让最重片的估算负担下降，"
+                f"估算时现有图按至少 {_LEVEL_MIN_HIT:.0%} 命中缓存算）"
+            )
+            log(f"[plan]   各片图数 {_was}")
+            log(f"[plan]           → {_now}")
+            for _u, (_a, _b, _x) in sorted(_final.items(), key=lambda kv: (-kv[1][2], kv[0])):
+                log(f"[plan]   作者 {_u}：#{_a} → #{_b}（{_x} 图）")
+            user_groups = _leveled
 
         # 5.1 三条断言（用户 2026-11-17 方案 3 第 5.1 条）——不通过直接失败，不启动 shard
         flat_users = [u for g in user_groups for u in g]
@@ -2063,6 +2112,88 @@ def _group_by_user(
         mapping[uid] = idx
 
     return groups, mapping
+
+
+# 再均衡时假设「现有图至少这么高的比例命中缓存」。取得偏高只会让搬动更保守（见下）。
+_LEVEL_MIN_HIT = 0.80
+# 一次搬动至少要让「最慢片的新识别张数估计」降这么多（单位：1/100 张），否则不搬。
+_LEVEL_MIN_GAIN = 500
+
+
+def _level_heavy_shards(
+    user_groups: list[list[str]],
+    user_images: dict[str, int],
+    hit_discount: float,
+) -> tuple[list[list[str]], list[tuple[str, int, int, int]]]:
+    """超载片有界再均衡：从最重片往外搬**整个作者**，每次搬动都必须让最慢片更轻。
+
+    ## ⚠ 2026-12-12 根因修复（12-11 18:00 档 dahkg 13 片实测）
+
+        片     帖    图   新识别   墙钟
+        #6     47  2015     688  1066s   ← 整轮 25.9 分钟就卡在这一片
+        #7     48  1761     270   374s
+        #12   127  1292     535   773s
+        其余       887~1129         369~567s
+
+    耗时由「新识别张数」决定，而新识别张数由图数决定。规则「老作者留原片、新作者进
+    最轻片」让重片里的老作者永远没人分担：#6 的 2015 张图里有 1506 张属于 4 个老作者。
+
+    ## 怎么搬（每一步都保证本轮不变慢）
+
+    每张图折成「要新识别的量」（单位 1/100 张）：
+      · 留在原片的图  = (1 − 命中率)：只有未命中的那部分要识别
+      · 本次被搬的图  = 1：缓存池按片隔离，搬过去在新片全部冷识别
+    一片的负担 = 该片所有作者之和。反复做：取负担最重的片，在它的作者和其余各片之间
+    找「搬完以后两片的较大负担」最小的一对，**且这个值必须比搬之前最重片的负担
+    至少低 _LEVEL_MIN_GAIN**；找不到就停。
+
+    · 每次搬动都让最重片更轻 → 本轮最慢片不会因为再均衡变慢（含被搬图的冷识别成本）
+    · 搬的是整个作者 → 台账落盘后它固定在新片，下一档起它的图在新片命中缓存
+    · 命中率取偏高是安全的：偏高 → 留在原片的图算得更便宜 → 搬得更少
+    · 搬不动的（放进去会让接收片超过当前最重片）就留下，不硬搬
+
+    返回 (新分组, 搬动列表[(作者, 原片, 新片, 图数)])。
+    """
+    n = len(user_groups)
+    groups = [list(g) for g in user_groups]
+    moves: list[tuple[str, int, int, int]] = []
+    if n < 2 or not any(int(v or 0) > 0 for v in user_images.values()):
+        return groups, moves
+    hit = max(_LEVEL_MIN_HIT, min(0.95, float(hit_discount or 0.0)))
+    warm = 100 - round(hit * 100)        # 留在原片的图，每张折算的新识别量
+    images = {u: max(0, int(user_images.get(u, 0))) for g in groups for u in g}
+    cost: dict[str, int] = {u: warm for g in groups for u in g}   # 每个作者每张图当前的折算量
+    load = [sum(cost[u] * images[u] for u in g) for g in groups]
+
+    while True:
+        src = max(range(n), key=lambda k: (load[k], -k))
+        if len(groups[src]) < 2:
+            break
+        best = None
+        for uid in groups[src]:
+            size = images[uid]
+            if size <= 0:
+                continue
+            lighter = load[src] - cost[uid] * size
+            for dst in range(n):
+                if dst == src:
+                    continue
+                new = max(lighter, load[dst] + 100 * size)
+                if new <= load[src] - _LEVEL_MIN_GAIN and (
+                    best is None or (new, -size, dst) < (best[0], -best[1], best[3])
+                ):
+                    best = (new, size, uid, dst)
+        if best is None:
+            break
+        _, size, uid, dst = best
+        groups[src].remove(uid)
+        groups[dst].append(uid)
+        load[src] -= cost[uid] * size
+        load[dst] += 100 * size
+        cost[uid] = 100
+        moves.append((uid, src, dst, size))
+
+    return groups, moves
 
 
 def _user_shard_path(state_dir: Path, source: str) -> Path:
