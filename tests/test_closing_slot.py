@@ -58,6 +58,21 @@ def test_closing_slot_collects_the_day_s_period_not_the_new_one(tmp_path):
     assert "锁定档位" in got["evidence"]["reason"]
 
 
+def test_rerun_of_the_closing_slot_still_locks_the_ledger(tmp_path):
+    """gate 自愈补跑带后缀：「21:55(补跑)」也必须锁台账期号，否则补跑会换到新一期。"""
+    assert _period.lock_policy("21:55(补跑)") == "keep_ledger"
+    assert _period.lock_policy(" 21:55 ") == "keep_ledger"
+    for slot in ("12:00(补跑)", "20:35(补跑)", "20:35", "", "verify", None):
+        assert _period.lock_policy(slot) == "allow_switch", slot
+    ledger = tmp_path / "current_period_dahkg.json"
+    ledger.write_text(json.dumps({"period": 347, "source": "dahkg"}), encoding="utf-8")
+    got = _period.detect_period_safe(
+        "dahkg", ledger, log=lambda m: None, first_page_rows=[{"periods": 348}],
+        lock_ledger=_period.lock_policy("21:55(补跑)") == "keep_ledger",
+    )
+    assert got["period"] == 347
+
+
 def test_other_slots_still_follow_the_source(tmp_path):
     """其余档位不锁：20:35 档即便源站已经换期（补跑跨过 21:35），也照常按源站当前期号走。"""
     for slot in ("12:00", "15:00", "18:00", "19:50", "20:35"):
@@ -72,7 +87,7 @@ def test_plan_wires_the_policy_and_merge_treats_it_as_final():
     import inspect
 
     plan_src = inspect.getsource(runner.do_plan)
-    assert '_period.PERIOD_LOCK_POLICY.get(slot, "allow_switch")' in plan_src
+    assert "_period.lock_policy(slot)" in plan_src
     assert "lock_ledger=lock_ledger" in plan_src
     merge_src = inspect.getsource(runner.do_merge_summary)
     assert '_slot_now == _slots_all[-1]' in merge_src, "末档 = HUB_SLOTS 的最后一个（封盘档）"

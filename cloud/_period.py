@@ -306,6 +306,15 @@ PERIOD_LOCK_POLICY: dict[str, str] = {
 }
 
 
+def lock_policy(slot: str) -> str:
+    """档位的换期策略。档位名带「(补跑)」后缀时按档位名本身查。
+
+    ⚠ 2026-12-13：gate 的自愈补跑传进来的是「21:55(补跑)」。按原样查不到就落到
+    默认的 allow_switch —— 封盘档被补跑时反而会换到新一期，当天的尾巴就补不上了。
+    """
+    return PERIOD_LOCK_POLICY.get(str(slot or "").split("(")[0].strip(), "allow_switch")
+
+
 def _display(period: int) -> int:
     """展示口径：整期号 2026322 -> 322。"""
     return int(normalize_period(period)) or int(period)

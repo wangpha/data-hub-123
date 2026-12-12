@@ -756,7 +756,7 @@ def do_plan(args) -> int:
         ledger_path = _resolve_state_dir(args, work) / f"current_period_{source}.json"
         # 档位锁定（PERIOD_LOCK_POLICY）：20:50 那轮强制用台账期号，不换期
         slot = str(getattr(args, "slot", "") or "")
-        policy = _period.PERIOD_LOCK_POLICY.get(slot, "allow_switch")
+        policy = _period.lock_policy(slot)
         lock_ledger = (policy == "keep_ledger")
         if slot:
             log(f"[plan] 档位={slot} 策略={policy}" + ("（本轮锁定台账期号）" if lock_ledger else ""))
