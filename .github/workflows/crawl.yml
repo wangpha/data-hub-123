@@ -3034,8 +3034,27 @@ jobs:
       #
       #   修法：不合并解压，而是**按源分目录**下载（merge-multiple: false 时
       #   download-artifact 会为每个 artifact 建子目录），再由下一步按源取自己的文件。
+      # ⚠ 2026-12-13：只有真实档位（HUB_SLOTS 之一，含「(补跑)」后缀）才把本轮 state 回写数据仓。
+      #   state 里的 effective / hitrate / snapshot 是下一档分片预算与防线的输入。
+      #   档位表之外的运行（verify / manual 等手动验证）测到的是非常规时点的值：
+      #   实测 03:17 的验证轮把 dahkg 每图成本写成 0.08（正午一档实测约 0.3），
+      #   下一档按它算容量偏乐观；还把当时 469 帖的快照当成了防线3 的上一轮基线。
+      #   这类运行照常发布数据，只是不回写 state。
+      - name: 判断是否回写 state（只有真实档位才回写）
+        id: keep_state
+        env:
+          SLOT_NAME: ${{ needs.gate.outputs.slot }}
+          SLOT_LIST: ${{ env.HUB_SLOTS }}
+        run: |
+          _s="${SLOT_NAME%(补跑)}"
+          _keep=0
+          for _n in $SLOT_LIST; do
+            if [ "$_n" = "$_s" ]; then _keep=1; fi
+          done
+          echo "keep_state=$_keep" >> "$GITHUB_OUTPUT"
+          echo "slot=${_s} → 回写 state=$_keep"
       - name: 下载各源跨轮状态（按源分目录，避免互相覆盖）
-        if: always()
+        if: always() && steps.keep_state.outputs.keep_state == '1'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -3050,7 +3069,7 @@ jobs:
       #   所以：源 X 的文件只从 state-X 目录取，绝不从别的源目录取。
       #   共享文件（pending_* 是每源独立，current_period_* 也是每源独立）同样按源取。
       - name: 合并各源 state（每个源只取自己那份）
-        if: always()
+        if: always() && steps.keep_state.outputs.keep_state == '1'
         working-directory: repo
         run: |
           set -uo pipefail
