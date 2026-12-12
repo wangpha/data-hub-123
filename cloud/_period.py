@@ -17,7 +17,10 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+
+_BJ = timezone(timedelta(hours=8))
 
 
 class PeriodAbort(RuntimeError):
@@ -287,13 +290,15 @@ def check_posts_period(posts: list[dict], target: int) -> dict:
 # 阶段 1（v5 任务书）：安全期号判定 =「第 1 页唯一性 + 台账锁定」
 # ---------------------------------------------------------------------------
 
-#: 各档位的换期策略（20:50 那轮锁台账，避免当晚数据被拆成两期）
+#: 各档位的换期策略。全部 allow_switch = 每档都按源站当前期号走。
+#: （历史上 20:50 那轮用过 keep_ledger 锁台账期号，防止当晚数据被拆成两期；
+#:   2026-12-13 核对：现行档位没有任何一档是 keep_ledger，键同步成当前五档，行为不变。）
 PERIOD_LOCK_POLICY: dict[str, str] = {
     "12:00": "allow_switch",
     "15:00": "allow_switch",
     "18:00": "allow_switch",
-    "20:15": "allow_switch",
-    "20:50": "keep_ledger",
+    "19:50": "allow_switch",
+    "20:35": "allow_switch",
 }
 
 
@@ -304,6 +309,58 @@ def _display(period: int) -> int:
 
 def _caliber(period: int) -> str:
     return "full" if int(period) >= 1_000_000 else "short"
+
+
+def beijing_now() -> datetime:
+    """北京时间。期号按北京日历编号（2026-12-12 = 346 期 = 年内第 346 天），
+    所以凡是「按日期推年份」都必须用北京日历，不能用 runner 本地时区（云端是 UTC）。"""
+    return datetime.now(_BJ)
+
+
+def beijing_year() -> int:
+    return beijing_now().year
+
+
+def plan_period_year(period: int, now: datetime | None = None) -> int:
+    """产物目录名 `澳门_<年>_<期>期` 里的年份。
+
+    整期号（aocai/tuku：2027001）年份就在期号里；短期号（dahkg：001）只能按北京日历取当年。
+    ⚠ 2026-12-13：workflow 里原有 14 处写死 2026，2027-01-01 起目录会建到去年去。
+    """
+    period = int(period)
+    if period >= 1_000_000:
+        return period // 1000
+    return int((now or beijing_now()).year)
+
+
+def state_period_key(period: int, now: datetime | None = None) -> int:
+    """按期分文件的状态文件（帖子快照 / 内容指纹快照）用的期号键：一律是整期号。
+
+    ⚠ 2026-12-13：dahkg/tuku 的期号是短期号，文件名以前只带短期号（snapshot_dahkg_320.json）。
+    明年同期号（320~365）会读到今年的旧快照 —— 防线3 把去年那一期的帖全算成「丢失」→ 每档都判不通过。
+    """
+    period = int(period)
+    return period if period >= 1_000_000 else plan_period_year(period, now) * 1000 + period
+
+
+def _is_year_rollover(ledger_period: int, period: int, now: datetime) -> bool:
+    """短期号跨年：台账还是往年的期，第 1 页已经是新年的期。
+
+    期号 = 年内第几天，所以「365 → 001」数值上变小，但它是换期，不是回退。
+    只在下面两种日历条件下成立，其余一律照旧按回退中止：
+      · 北京时间的 1 月，页面期号在 1 ~ 今天之间（今年已经到过的那一天）；
+        台账 ≥ 32 就不可能是今年 1 月的期（1 月只有 31 天）
+      · 北京时间 12 月 25 日以后，页面是 001~007（源站 21:35 换期后的当晚补跑）
+    """
+    if ledger_period < 32:
+        return False
+    if now.tzinfo is not None:
+        now = now.astimezone(_BJ)
+    if now.month == 1:
+        return 1 <= period <= now.day
+    if now.month == 12 and now.day >= 25:
+        return 1 <= period <= 7
+    return False
 
 
 def _fetch_first_page(source: str) -> list[dict]:
@@ -368,12 +425,17 @@ def detect_period_safe(
     log: Callable[[str], None] | None = None,
     first_page_rows: list[dict] | None = None,
     lock_ledger: bool = False,
+    now: datetime | None = None,
 ) -> dict:
     """安全期号判定：第 1 页唯一性 + 台账锁定（8 种情况，见 v5 任务书阶段 1）。
 
     与现有 `detect_period` 的关系：**并存**，不改旧函数。
     `first_page_rows` 只为单测注入；生产传 None 时走 `_fetch_first_page(source)`。
+    `now` 同理只为单测注入（跨年判定要看日历），生产传 None 取北京时间。
+    ⚠ 2026-12-13：短期号跨年（365 → 001）原来会被判成「回退」而中止，
+    现在「情况 4」和「情况 5」都先过 `_is_year_rollover`。
     """
+    _now = now or beijing_now()
     import json as _json
     from pathlib import Path as _Path
 
@@ -418,11 +480,18 @@ def detect_period_safe(
             return _result(p, "与台账一致", code="single_consistent")
         if p > ledger_period:
             return _result(p, f"换期 {ledger_period}→{p}", code="single_greater")
+        if _is_year_rollover(ledger_period, p, _now):
+            return _result(p, f"跨年换期 {ledger_period}→{p}", code="single_year_rollover")
         raise PeriodAbort(
             f"[期号/{source}] 源站期号回退：台账 {ledger_period} > 当前 {p}（第1页 {sorted(periods | {p})}）"
         )
     if len(periods) > 1:                                   # 情况 5/6
         if ledger_period:
+            # 跨年夜的混期页（365 与 001 同时在第 1 页）：新年的期号才是当期
+            for q in sorted(periods, reverse=True):
+                if _is_year_rollover(ledger_period, q, _now):
+                    return _result(q, f"跨年换期 {ledger_period}→{q}（第1页混期，取新年期号）",
+                                   code="mixed_year_rollover")
             return _result(ledger_period, "过渡期混期，用台账", code="mixed_ledger")
         pmax = max(periods)
         return _result(pmax, "过渡期无台账取最大", code="mixed_max")

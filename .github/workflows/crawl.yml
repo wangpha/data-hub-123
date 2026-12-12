@@ -72,7 +72,7 @@ on:
         default: "0"
         type: string
       slot:
-        description: "档位（12:00/15:00/18:00/19:50/20:40）。20:40 会锁定台账期号不换期；空=不锁"
+        description: "档位（12:00/15:00/18:00/19:50/20:35）。手动触发时留空=自动按北京时间判定；填写=按该档记账"
         required: false
         default: ""
         type: string
@@ -94,7 +94,8 @@ on:
   # ✅ 生产定时任务已启用（2026-11-20 Gate 1–5 全部通过）
   # 每天五轮（北京时间）= UTC 时区；按 317 期真实发布节奏定的档位：
   #   12:00 → 04:00Z   15:00 → 07:00Z   18:00 → 10:00Z
-  #   19:50 → 11:50Z   20:40 → 12:40Z（跑完约 21:00，赶在开奖前）
+  #   19:50 → 11:50Z   20:35 → 12:35Z（跑完约 21:00，赶在开奖前）
+  #   ⚠ 2026-12-13：末档 20:40 → 20:35（用户要求提前）。与 19:50 的窗口仍不重叠（1219 < 1235）。
   # 去掉原来的 23:00：20:50 之后的数据不需要。
   # 云端定时（2026-11-20 启用：Gate 1–5 全部通过后解除注释）
   # GitHub 服务器自己按点跑，与本机开关机无关。
@@ -114,7 +115,7 @@ on:
   #   · cron 改每 10 分钟（高频 cron 调度压力小、延迟小；实测高频远比低频可靠）
   #   · 新增 `gate` job 用**北京时间**判断是否该跑五档，不该跑直接 exit 0
   #   · 五档命中窗口各宽 10 分钟（覆盖 cron 延迟）：
-  #       12:00-12:09 / 15:00-15:09 / 18:00-18:09 / 19:50-19:59 / 20:40-20:49
+  #       12:00-12:09 / 15:00-15:09 / 18:00-18:09 / 19:50-19:59 / 20:35-20:44
 #   ⚠ 20:10 档（原设计 20:15，已改）：窗口 20:10-20:39，cron 每 5 分钟必命中，
 #     而 20:20 起跑 15-20 分钟会压到 21:31 开奖，故提前到 20:10）
   #   · 仓库是 public → Actions 分钟数免费，144 次/天的空跑无成本
@@ -153,7 +154,7 @@ on:
     #   15:00 窗口 900..929 → :03(=903) 命中；
     #   18:00 窗口 1080..1109 → :03(=1083) 命中；
     #   19:50 窗口 1190..1219 → 20:03(=1203) 命中（:03 那次）；
-    #   20:40 窗口 1240..1269 → 21:03(=1263) 命中。
+     #   20:35 窗口 1235..1264 → 21:03(=1263) 命中。
     #   → 每档至少命中 1 次。
     #
     #   真正的主力仍是 alarm.yml（每小时轮询，命中率更高）。
@@ -232,7 +233,7 @@ env:
   #   ("12:00","15:00","18:00","20:10","20:40")，改档位时不同步会导致
   #   「新档位 publish 不写 completedSlots → gate 认为没跑过 → 反复补跑」。
   #   现在统一由本变量派生，避免两处不同源。
-  HUB_SLOTS: "12:00 15:00 18:00 19:50 20:40"
+  HUB_SLOTS: "12:00 15:00 18:00 19:50 20:35"
   #   ① aocai 1→6：plan 算出需 6 片（全片 114.7 分钟 ÷ 18.8），但 matrix 只给 1 片
   #      → 那 1 片收全量 → 时间预算到点 → 2215 张图 not_processed → 防线2 失败。
   #   ② dahkg 18→12→10：实测每片只要 2-7 分钟（预算 16 分钟），降片数不影响完整性。
@@ -529,7 +530,7 @@ jobs:
             _IN_SLOT_WINDOW=0
             _NOW_M_TMP=$(( 10#$(TZ=Asia/Shanghai date +%H) * 60 + 10#$(TZ=Asia/Shanghai date +%M) ))
             # ⚠ 2026-12-05：从 HUB_SLOTS 派生（不再硬编码分钟数，避免改档位时不同源）
-            for _sn2 in ${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:40}; do
+            for _sn2 in ${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:35}; do
               _sh2=${_sn2%%:*}; _sm2b=${_sn2##*:}
               _sm=$(( 10#$_sh2 * 60 + 10#$_sm2b ))
               if [ "$_NOW_M_TMP" -ge "$_sm" ] && [ "$_NOW_M_TMP" -le $((_sm + 29)) ]; then
@@ -596,9 +597,9 @@ jobs:
           #   名称从全局 env HUB_SLOTS 派生（唯一事实源）；
           #   分钟数从名称换算（HH*60+MM），不再手写第二份数字。
           #   ⚠ 2026-12-05 用户要求：耗时问题彻底修复后把 20:10 提前到 19:50。
-          #     窗口 1190..1219，与 20:40 的 1240..1269 仍不重叠（1219 < 1240）。
+          #     窗口 1190..1219，与 20:35 的 1235..1264 仍不重叠（1219 < 1235）。
           # ------------------------------------------------------------------
-          SLOTS_NAME="${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:40}"
+          SLOTS_NAME="${HUB_SLOTS:-12:00 15:00 18:00 19:50 20:35}"
           SLOTS_MIN=""
           for _sn in $SLOTS_NAME; do
             _sh=${_sn%%:*}; _sm2=${_sn##*:}
@@ -613,7 +614,7 @@ jobs:
           #   WIN 从 10 放宽到 29（档后 30 分钟内任何触发都算正常命中）。
           #   配合 cron 每 5 分钟一次，最坏延迟 = 5 分钟。
           #   边界验证：720+29=749 < 900；900+29=929 < 1080；
-          #            1080+29=1109 < 1190；1190+29=1219 < 1240 ✅ 均不重叠
+          #            1080+29=1109 < 1190；1190+29=1219 < 1235 ✅ 均不重叠
           WIN=29
           HIT_NAME=""
           i=0
@@ -1048,18 +1049,20 @@ jobs:
         working-directory: repo
         run: |
           python - <<'PY' >> "$GITHUB_OUTPUT"
-          import glob, json
+          import glob, json, time
           fs = glob.glob("work/plan/plan_*.json")
-          p = 0
-          if fs:
-              p = int((json.load(open(fs[0], encoding="utf-8")).get("period") or 0))
+          doc = json.load(open(fs[0], encoding="utf-8")) if fs else {}
+          p = int(doc.get("period") or 0)
           print("period=" + str(p))
           # ⚠ 2026-12-02：短期号（2026337 → 337）。
           #   缓存 key 必须用它，否则前缀与历史条目不匹配 → 跨期复用全丢。
-          s = str(p)
-          if s.startswith("2026") and len(s) > 4:
-              s = s[4:]
-          print("period_short=" + s)
+          # ⚠ 2026-12-13：不再从期号字符串里判断/截掉年份（跨年后整期号是 2027001、短期号是 1）。
+          #   展示期号和年份都取 plan 的（periodDisplay / periodYear），与 core 建目录用的值同源。
+          display = int(doc.get("periodDisplay") or 0) or (p % 1000 if p >= 1_000_000 else p)
+          print("period_short=" + str(display))
+          year = int(doc.get("periodYear") or 0) or (p // 1000 if p >= 1_000_000 else 0) \
+              or time.gmtime(time.time() + 8 * 3600).tm_year
+          print("period_year=" + str(year))
           PY
       - name: 恢复元数据缓存（层1·按期隔离）
         uses: actions/cache@v4
@@ -1117,10 +1120,11 @@ jobs:
           #   修法：先按「源+期号」预建期目录和 .cache/ocr，再铺回。
           SRC="dahkg"
           SUB="大港澳"
-          # 期号可能是 2026325 或 325，两种目录名都建（同一个位置，取短的）
-          P3=$(echo "$PERIOD" | sed 's/^2026//')
-          [ -z "$P3" ] && P3="$PERIOD"
-          mkdir -p "work/out/$SUB/澳门_2026_${P3}期/.cache/ocr"
+          # ⚠ 2026-12-13：期目录名用 plan 给的年份和展示期号（原来写死 2026、再用 sed 从整期号里截）
+          P3="${{ steps.period.outputs.period_short }}"
+          P_YEAR="${{ steps.period.outputs.period_year }}"
+          PDIR="澳门_${P_YEAR}_${P3}期"
+          mkdir -p "work/out/$SUB/$PDIR/.cache/ocr"
           n=0
           for d in $(find work/out -type d -name .cache 2>/dev/null); do
             [ -d "$d" ] || continue
@@ -1130,7 +1134,7 @@ jobs:
             n=$((n+1))
           done
           echo "铺回 $n 个 .cache（meta 期号=$PERIOD / OCR $(ls work/ocr-cache/ocr 2>/dev/null | wc -l) 个文件）"
-          echo "预建目录：work/out/$SUB/澳门_2026_${P3}期/.cache/ocr ($(ls work/out/$SUB/澳门_2026_${P3}期/.cache/ocr 2>/dev/null | wc -l) 个)"
+          echo "预建目录：work/out/$SUB/$PDIR/.cache/ocr ($(ls work/out/$SUB/$PDIR/.cache/ocr 2>/dev/null | wc -l) 个)"
       # ⚠ 2026-12-08 根因修复（实测 69 张已识别的图被重新识别）：
       #   URL→sha 索引原先只存在**本片**的 OCR 缓存里（`ocr-pool-<源>-sh<片>`）。
       #   但 plan 的「按用户分组」**跨轮不稳定**（实测分片作者数从 9 变 23、11 变 20），
@@ -1215,7 +1219,12 @@ jobs:
         run: |
           set +e
           # 列出本组全部条目（按创建时间降序）
-          gh api "repos/$REPO/actions/caches?per_page=100" --paginate             --jq ".actions_caches[] | select(.key | startswith(\"$GROUP_PREFIX\")) | [.id, .key, .created_at] | @tsv"             > /tmp/caches.tsv 2>/dev/null || true
+          # ⚠ 2026-12-13：加 `key=` 让服务端按前缀过滤（实测 key= 是前缀匹配）。
+          #   原来不带 key 是把**全仓库**缓存逐页拉下来再本地过滤：条目每天净增约 166 个，
+          #   3005 条 = 31 页 × 13 个 dahkg 分片 × 3 组 = 每档 1209 次请求，且随天数线性上涨
+          #   （GITHUB_TOKEN 额度 1000 次/小时/仓库）；本步骤带 `|| true`，一旦被限额
+          #   就是静默不再清理 → ocr-pool 重新无限累积撞 10 GB。过滤后恒定 39 次/档。
+          gh api "repos/$REPO/actions/caches?key=$GROUP_PREFIX&per_page=100" --paginate             --jq ".actions_caches[] | select(.key | startswith(\"$GROUP_PREFIX\")) | [.id, .key, .created_at] | @tsv"             > /tmp/caches.tsv 2>/dev/null || true
           total=$(wc -l < /tmp/caches.tsv 2>/dev/null || echo 0)
           echo "本组共 $total 个条目（前缀 $GROUP_PREFIX）"
           # ⚠ 关键：本步骤运行在 actions/cache 的 **post-job save 之前**，
@@ -1246,7 +1255,12 @@ jobs:
         run: |
           set +e
           # 列出本组全部条目（按创建时间降序）
-          gh api "repos/$REPO/actions/caches?per_page=100" --paginate             --jq ".actions_caches[] | select(.key | startswith(\"$GROUP_PREFIX\")) | [.id, .key, .created_at] | @tsv"             > /tmp/caches.tsv 2>/dev/null || true
+          # ⚠ 2026-12-13：加 `key=` 让服务端按前缀过滤（实测 key= 是前缀匹配）。
+          #   原来不带 key 是把**全仓库**缓存逐页拉下来再本地过滤：条目每天净增约 166 个，
+          #   3005 条 = 31 页 × 13 个 dahkg 分片 × 3 组 = 每档 1209 次请求，且随天数线性上涨
+          #   （GITHUB_TOKEN 额度 1000 次/小时/仓库）；本步骤带 `|| true`，一旦被限额
+          #   就是静默不再清理 → ocr-pool 重新无限累积撞 10 GB。过滤后恒定 39 次/档。
+          gh api "repos/$REPO/actions/caches?key=$GROUP_PREFIX&per_page=100" --paginate             --jq ".actions_caches[] | select(.key | startswith(\"$GROUP_PREFIX\")) | [.id, .key, .created_at] | @tsv"             > /tmp/caches.tsv 2>/dev/null || true
           total=$(wc -l < /tmp/caches.tsv 2>/dev/null || echo 0)
           echo "本组共 $total 个条目（前缀 $GROUP_PREFIX）"
           # ⚠ 关键：本步骤运行在 actions/cache 的 **post-job save 之前**，
@@ -1277,7 +1291,12 @@ jobs:
         run: |
           set +e
           # 列出本组全部条目（按创建时间降序）
-          gh api "repos/$REPO/actions/caches?per_page=100" --paginate             --jq ".actions_caches[] | select(.key | startswith(\"$GROUP_PREFIX\")) | [.id, .key, .created_at] | @tsv"             > /tmp/caches.tsv 2>/dev/null || true
+          # ⚠ 2026-12-13：加 `key=` 让服务端按前缀过滤（实测 key= 是前缀匹配）。
+          #   原来不带 key 是把**全仓库**缓存逐页拉下来再本地过滤：条目每天净增约 166 个，
+          #   3005 条 = 31 页 × 13 个 dahkg 分片 × 3 组 = 每档 1209 次请求，且随天数线性上涨
+          #   （GITHUB_TOKEN 额度 1000 次/小时/仓库）；本步骤带 `|| true`，一旦被限额
+          #   就是静默不再清理 → ocr-pool 重新无限累积撞 10 GB。过滤后恒定 39 次/档。
+          gh api "repos/$REPO/actions/caches?key=$GROUP_PREFIX&per_page=100" --paginate             --jq ".actions_caches[] | select(.key | startswith(\"$GROUP_PREFIX\")) | [.id, .key, .created_at] | @tsv"             > /tmp/caches.tsv 2>/dev/null || true
           total=$(wc -l < /tmp/caches.tsv 2>/dev/null || echo 0)
           echo "本组共 $total 个条目（前缀 $GROUP_PREFIX）"
           # ⚠ 关键：本步骤运行在 actions/cache 的 **post-job save 之前**，
@@ -1471,18 +1490,20 @@ jobs:
         working-directory: repo
         run: |
           python - <<'PY' >> "$GITHUB_OUTPUT"
-          import glob, json
+          import glob, json, time
           fs = glob.glob("work/plan/plan_*.json")
-          p = 0
-          if fs:
-              p = int((json.load(open(fs[0], encoding="utf-8")).get("period") or 0))
+          doc = json.load(open(fs[0], encoding="utf-8")) if fs else {}
+          p = int(doc.get("period") or 0)
           print("period=" + str(p))
           # ⚠ 2026-12-02：短期号（2026337 → 337）。
           #   缓存 key 必须用它，否则前缀与历史条目不匹配 → 跨期复用全丢。
-          s = str(p)
-          if s.startswith("2026") and len(s) > 4:
-              s = s[4:]
-          print("period_short=" + s)
+          # ⚠ 2026-12-13：不再从期号字符串里判断/截掉年份（跨年后整期号是 2027001、短期号是 1）。
+          #   展示期号和年份都取 plan 的（periodDisplay / periodYear），与 core 建目录用的值同源。
+          display = int(doc.get("periodDisplay") or 0) or (p % 1000 if p >= 1_000_000 else p)
+          print("period_short=" + str(display))
+          year = int(doc.get("periodYear") or 0) or (p // 1000 if p >= 1_000_000 else 0) \
+              or time.gmtime(time.time() + 8 * 3600).tm_year
+          print("period_year=" + str(year))
           PY
       - name: 恢复元数据缓存（层1·按期隔离）
         uses: actions/cache@v4
@@ -1532,10 +1553,11 @@ jobs:
           #   修法：先按「源+期号」预建期目录和 .cache/ocr，再铺回。
           SRC="aocai"
           SUB="澳彩交流"
-          # 期号可能是 2026325 或 325，两种目录名都建（同一个位置，取短的）
-          P3=$(echo "$PERIOD" | sed 's/^2026//')
-          [ -z "$P3" ] && P3="$PERIOD"
-          mkdir -p "work/out/$SUB/澳门_2026_${P3}期/.cache/ocr"
+          # ⚠ 2026-12-13：期目录名用 plan 给的年份和展示期号（原来写死 2026、再用 sed 从整期号里截）
+          P3="${{ steps.period.outputs.period_short }}"
+          P_YEAR="${{ steps.period.outputs.period_year }}"
+          PDIR="澳门_${P_YEAR}_${P3}期"
+          mkdir -p "work/out/$SUB/$PDIR/.cache/ocr"
           n=0
           for d in $(find work/out -type d -name .cache 2>/dev/null); do
             [ -d "$d" ] || continue
@@ -1545,7 +1567,7 @@ jobs:
             n=$((n+1))
           done
           echo "铺回 $n 个 .cache（meta 期号=$PERIOD / OCR $(ls work/ocr-cache/ocr 2>/dev/null | wc -l) 个文件）"
-          echo "预建目录：work/out/$SUB/澳门_2026_${P3}期/.cache/ocr ($(ls work/out/$SUB/澳门_2026_${P3}期/.cache/ocr 2>/dev/null | wc -l) 个)"
+          echo "预建目录：work/out/$SUB/$PDIR/.cache/ocr ($(ls work/out/$SUB/$PDIR/.cache/ocr 2>/dev/null | wc -l) 个)"
       - name: 分片预热（只处理本片：详情+回复+图片+OCR）
         id: shard
         working-directory: repo
@@ -1790,18 +1812,20 @@ jobs:
         working-directory: repo
         run: |
           python - <<'PY' >> "$GITHUB_OUTPUT"
-          import glob, json
+          import glob, json, time
           fs = glob.glob("work/plan/plan_*.json")
-          p = 0
-          if fs:
-              p = int((json.load(open(fs[0], encoding="utf-8")).get("period") or 0))
+          doc = json.load(open(fs[0], encoding="utf-8")) if fs else {}
+          p = int(doc.get("period") or 0)
           print("period=" + str(p))
           # ⚠ 2026-12-02：短期号（2026337 → 337）。
           #   缓存 key 必须用它，否则前缀与历史条目不匹配 → 跨期复用全丢。
-          s = str(p)
-          if s.startswith("2026") and len(s) > 4:
-              s = s[4:]
-          print("period_short=" + s)
+          # ⚠ 2026-12-13：不再从期号字符串里判断/截掉年份（跨年后整期号是 2027001、短期号是 1）。
+          #   展示期号和年份都取 plan 的（periodDisplay / periodYear），与 core 建目录用的值同源。
+          display = int(doc.get("periodDisplay") or 0) or (p % 1000 if p >= 1_000_000 else p)
+          print("period_short=" + str(display))
+          year = int(doc.get("periodYear") or 0) or (p // 1000 if p >= 1_000_000 else 0) \
+              or time.gmtime(time.time() + 8 * 3600).tm_year
+          print("period_year=" + str(year))
           PY
       - name: 恢复元数据缓存（层1·按期隔离）
         uses: actions/cache@v4
@@ -1866,13 +1890,14 @@ jobs:
           #   修法：铺回时**同时**覆盖两种可能的位置 —— 带前缀与不带前缀，
           #        这样无论模块写到哪里都能命中；多余的目录无害（find 会一起铺）。
           SUB="49图库"
-          # 期号可能是 2026325 或 325，两种目录名都建（同一个位置，取短的）
-          P3=$(echo "$PERIOD" | sed 's/^2026//')
-          [ -z "$P3" ] && P3="$PERIOD"
+          # ⚠ 2026-12-13：期目录名用 plan 给的年份和展示期号（原来写死 2026、再用 sed 从整期号里截）
+          P3="${{ steps.period.outputs.period_short }}"
+          P_YEAR="${{ steps.period.outputs.period_year }}"
+          PDIR="澳门_${P_YEAR}_${P3}期"
           # ① tuku 真实产物根（无源名前缀）—— 这是**必须**命中的那个
-          mkdir -p "work/out/澳门_2026_${P3}期/.cache/ocr"
+          mkdir -p "work/out/$PDIR/.cache/ocr"
           # ② 历史回采目录（带 49图库 前缀）—— 保留，兼容回采产物
-          mkdir -p "work/out/$SUB/澳门_2026_${P3}期/.cache/ocr"
+          mkdir -p "work/out/$SUB/$PDIR/.cache/ocr"
           n=0
           for d in $(find work/out -type d -name .cache 2>/dev/null); do
             [ -d "$d" ] || continue
@@ -1882,8 +1907,8 @@ jobs:
             n=$((n+1))
           done
           echo "铺回 $n 个 .cache（meta 期号=$PERIOD / OCR $(ls work/ocr-cache/ocr 2>/dev/null | wc -l) 个文件）"
-          echo "预建目录A（tuku 真实产物根）：work/out/澳门_2026_${P3}期/.cache/ocr ($(ls work/out/澳门_2026_${P3}期/.cache/ocr 2>/dev/null | wc -l) 个)"
-          echo "预建目录B（历史回采）：work/out/$SUB/澳门_2026_${P3}期/.cache/ocr ($(ls work/out/$SUB/澳门_2026_${P3}期/.cache/ocr 2>/dev/null | wc -l) 个)"
+          echo "预建目录A（tuku 真实产物根）：work/out/$PDIR/.cache/ocr ($(ls work/out/$PDIR/.cache/ocr 2>/dev/null | wc -l) 个)"
+          echo "预建目录B（历史回采）：work/out/$SUB/$PDIR/.cache/ocr ($(ls work/out/$SUB/$PDIR/.cache/ocr 2>/dev/null | wc -l) 个)"
       - name: 分片预热（只处理本片：详情+回复+图片+OCR）
         id: shard
         working-directory: repo
@@ -2805,7 +2830,9 @@ jobs:
     permissions:
       actions: write
       contents: read
-    runs-on: ubuntu-latest
+    # 2026-12-13：与其余 job 统一钉 24.04。ubuntu-latest 会随 GitHub 换代（现在是 26.04），
+    #   看门狗脚本没在新系统上验证过，换代不该由别人替我们决定。
+    runs-on: ubuntu-24.04
     timeout-minutes: 110
     steps:
       - name: 整轮监控（步骤级软超时 + 100 分钟兜底）
@@ -3174,6 +3201,26 @@ jobs:
           if [ "$_pushed" != "1" ]; then
             echo "::error::git push 连续 3 次失败（数据未推送到数据仓）"
             exit 1
+          fi
+      - name: 数据仓令牌到期检查（只记日志，不阻断）
+        if: always()
+        env:
+          DATA_TOKEN: ${{ secrets.HUB_DATA_TOKEN }}
+        run: |
+          # 2026-12-13：GitHub 对带过期时间的令牌会在响应头里给出到期时刻（UTC）。
+          #   令牌一过期，每一档的 publish 都会失败 —— 提前知道到期日，比当天才发现强。
+          #   日志里只出现到期时间，不出现令牌本身。
+          _exp=$(curl -sS -D - -o /dev/null --max-time 20 \
+                   -H "Authorization: Bearer $DATA_TOKEN" https://api.github.com/user 2>/dev/null \
+                 | tr -d '\r' | awk 'tolower($1)=="github-authentication-token-expiration:" {print $2}' | head -1)
+          if [ -z "$_exp" ]; then
+            echo "[publish] HUB_DATA_TOKEN 到期时间：接口未返回（不过期的令牌就是这样）"
+          else
+            _left=$(( ( $(date -u -d "$_exp" +%s) - $(date -u +%s) ) / 86400 ))
+            echo "[publish] HUB_DATA_TOKEN 到期时间：$_exp（剩 ${_left} 天）"
+            if [ "$_left" -lt 30 ]; then
+              echo "::warning::数据仓令牌 HUB_DATA_TOKEN 将在 ${_left} 天后过期（$_exp）。过期后每一档都无法发布，请尽快在仓库 Secrets 里换成新令牌"
+            fi
           fi
       - name: 上传合并结果
         if: always()

@@ -12,6 +12,11 @@
 rapidocr-onnxruntime==1.2.3
 onnxruntime==1.24.4          # 与本地安装版 _internal 里的 onnxruntime 同版本
 numpy==2.4.3
+# ⚠ 2026-12-13：rapidocr-onnxruntime 硬依赖 `opencv-python>=4.5.1.48`，pip 一定会再装一个
+#   opencv-python（headless 不满足这个依赖名）。以前只钉了 headless，opencv-python 跟着 PyPI 漂
+#   （实测 runner 装到 5.1.0.95），pip 缓存一旦淘汰重建，OpenCV 版本就可能悄悄变 → 识别行为不可复现。
+#   两个发行包都钉到同一版本（与本机一致，本机实测 cv2 4.13.0）。
+opencv-python==4.13.0.92
 opencv-python-headless==4.13.0.92
 pillow==12.1.1
 

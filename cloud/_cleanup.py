@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import re
 import shutil
 import time
 from datetime import date, datetime, timedelta
@@ -80,13 +81,23 @@ def cleanup_images(
     }
 
 
+_PERIOD_NAME_RE = re.compile(r"_(\d{4})_(\d+)期")
+
+
 def _period_sort_key(path: Path | str) -> tuple[int, str]:
-    """期目录名形如 `澳门_2026_317期`，按其中的期号排序。
+    """期目录名形如 `澳门_2026_317期`，按（年份, 期号）排序。
 
     2026-11-23：接受 Path 或 str（轮转时两种形态都可能传进来，
     目录用 Path、`.tar.gz` 去掉后缀后用 str）。
+
+    ⚠ 2026-12-13：原来只取期号数字。短期号每年从 001 重新开始，
+    2027-01-02 起 `澳门_2027_001期` 排在最前 → 「保留最近 30 期」把新期当最旧的一期删掉
+    （单测 test_year_rollover.py 实测删的正是 001 期）。名字里带年份的按「年×1000+期」排。
     """
     name = path.name if isinstance(path, Path) else str(path)
+    m = _PERIOD_NAME_RE.search(name)
+    if m:
+        return (int(m.group(1)) * 1000 + int(m.group(2)), name)
     digits = "".join(ch for ch in name.split("_")[-1] if ch.isdigit())
     try:
         return (int(digits or 0), name)

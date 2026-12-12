@@ -806,6 +806,8 @@ def do_plan(args) -> int:
         "period": period,               # 传给该源模块的值（dahkg=短期号，aocai/tuku=整期号）
         "periodDisplay": display,       # 目录/报告用的短期号
         "periodCaliber": caliber,
+        # 产物目录名 `澳门_<年>_<期>期` 里的年份：workflow 建目录必须用它，不能写死 2026（2026-12-13）
+        "periodYear": _period.plan_period_year(period),
         "createdAt": _beijing_now_iso(),
         "periodEvidence": evidence,
         "scan": {k: v for k, v in scan.items() if k != "unionMeta"},
@@ -981,7 +983,10 @@ def do_plan(args) -> int:
                 for aid, v in prefetched.items()
             }
             # 阶段2：快照按期分文件（hashsnapshot_<源>_<期>.json），旧的无期号文件只在缺新文件时兜底读一次
-            snap_new = state_dir / f"hashsnapshot_{source}_{period}.json"
+            # ⚠ 2026-12-13：文件名里的期号用整期号（_period.state_period_key）。短期号每年重复，
+            #   只带短期号的话明年同一期号会读到今年的旧快照。
+            _skey = _period.state_period_key(period)
+            snap_new = state_dir / f"hashsnapshot_{source}_{_skey}.json"
             snap_old = state_dir / f"hashsnapshot_{source}.json"
             prev = _guard.load_json(snap_new, {}) or (_guard.load_json(snap_old, {}) if snap_old.exists() else {})
             prev_map = (prev or {}).get("hashes") or {}
@@ -1007,7 +1012,7 @@ def do_plan(args) -> int:
                     "detectedAt": _beijing_now_iso(),
                     "count": len(changed),
                     "newPosts": new_posts,
-                    "comparedAgainst": f"hashsnapshot_{source}_{period}.json@prevPeriod={prev_period}",
+                    "comparedAgainst": f"hashsnapshot_{source}_{_skey}.json@prevPeriod={prev_period}",
                     "changes": changed,
                 },
             )
@@ -3365,7 +3370,7 @@ def _ensure_text_products(out_dir: Path, source: str, period: int, log) -> list[
 
         posts: list[dict] = []
         meta: dict = {}
-        from . import _reconcile
+        from . import _period, _reconcile
 
         meta, posts = _reconcile.load_products(out_dir)
         if not posts:
@@ -3374,7 +3379,7 @@ def _ensure_text_products(out_dir: Path, source: str, period: int, log) -> list[
         text_report.write_text_report(
             out_dir, posts,
             period=int(period),
-            year=int(meta.get("year") or 0) or 2026,
+            year=int(meta.get("year") or 0) or _period.plan_period_year(period),
             generated_at=str(meta.get("generatedAt") or ""),
             lottery_name=_source.source_label(source),
             date_text=backfill.fallback_date(period),
@@ -4396,6 +4401,37 @@ def _iter_images(post: dict):
                 yield im
 
 
+#: 图片有本地文件、但识别没做成的 ocr.status。
+#:   error            重试 3 轮仍抛异常
+#:   not_downloaded   文件落盘了但 OCR 没跑（tuku 批次超时后下载线程回写 localPath）
+_OCR_FAILED_STATUSES = ("error", "not_downloaded")
+
+
+def _classify_product_ocr(ocr: dict) -> str:
+    """没有缓存 rows 时，按产物自己的 ocr 字段判定这张图算什么。
+
+    返回：
+      "nocache"     没做 / 分片预算跳过 / 空结果        → 缺失
+      "ocr_failed"  识别失败 / 落盘但没跑                → 缺失
+      "ok"          分片已识别（可能纯粹无结构化行）      → 有结果
+
+    ⚠ 2026-12-13 根因修复：原来只看「status 非空或有 fullText」就算有结果，
+      识别**失败**的图（`ocr.status == "error"`，重试 3 轮仍抛异常）因此被算成
+      「已还原」—— 实测把一期的图全部改成 error，合并仍报「缺失率 0.0%」并通过。
+      「有文件但识别没做成」与「没识别」是同一种缺失。
+      第 ③ 层（无缓存条目但产物已有 fullText 或 status）保留，依据见下方 11-25 的实测：
+      装饰图/纯标题图天然没有结构化行，缓存里不会有它的 rows，但识别确实跑过。
+    """
+    _st = str(ocr.get("status") or "").strip().lower()
+    if _st in ("not_processed", "budget_skipped"):
+        return "nocache"
+    if _st in _OCR_FAILED_STATUSES:
+        return "ocr_failed"
+    if str(ocr.get("fullText") or "").strip() or ocr.get("rows") or _st:
+        return "ok"
+    return "nocache"
+
+
 def do_merge_summary(args) -> int:
     """merge 只汇总：不扫列表、不抓详情、不下载图片、不做 OCR、不调 main()。"""
     import time as _time
@@ -4499,7 +4535,8 @@ def do_merge_summary(args) -> int:
                     "lottery": (plan.get("lottery") or ""),
                     "lotteryName": str(plan.get("lotteryName") or "澳门"),
                     "lotteryType": int(plan.get("lotteryType") or 0),
-                    "year": int(plan.get("year") or 0) or 2026,
+                    # 2026-12-13：兜底年份不能写死 2026（跨年后短期号要按北京日历取当年）
+                    "year": int(plan.get("year") or 0) or _period.plan_period_year(int(plan.get("period") or 0)),
                     "period": int(plan.get("period") or 0),
                     "periodDisplay": int(plan.get("periodDisplay") or 0),
                     "shard": 0,
@@ -4872,6 +4909,7 @@ def do_merge_summary(args) -> int:
     #   fullText 缺失率只用「有图片文件但没 OCR 结果」算，不再冤枉下载失败。
     n_not_downloaded = 0
     n_cache_skipped = 0
+    n_ocr_failed = 0
     for p in merged:
         for im in _iter_images(p):
             lp = str((im or {}).get("localPath") or "")
@@ -4924,49 +4962,48 @@ def do_merge_summary(args) -> int:
                 ocr["fullText"] = _ms.build_fulltext_from_rows(rows, rc, ocr.get("rowIndexes"))
                 n_ft += 1
                 continue
-            # 无缓存条目 → 看产物自己有没有识别结果
-            _st = str(ocr.get("status") or "").strip()
-            _has_ft = bool(str(ocr.get("fullText") or "").strip())
-            _has_rows = bool(ocr.get("rows"))
-            if _st in ("not_processed", "budget_skipped"):
+            # 无缓存条目 → 看产物自己有没有识别结果（判据见 _classify_product_ocr）
+            _cls = _classify_product_ocr(ocr)
+            if _cls == "nocache":
                 n_nocache += 1
                 continue
-            if _has_ft or _has_rows or _st:
-                # 分片已经识别过（可能纯粹无结构化行）→ 算有结果，不重复还原
-                n_ft += 1
+            if _cls == "ocr_failed":
+                n_ocr_failed += 1
                 continue
-            n_nocache += 1
+            # 分片已经识别过（可能纯粹无结构化行）→ 算有结果，不重复还原
+            n_ft += 1
             continue
     # ⚠ 2026-11-23 根因修复（审查发现 L2：这段原来零断言，静默失败）
     #   历史 run 实录「fullText 还原 0 张（无缓存 413 张）」仍然继续跑 →
     #   图内文字（OCR 结果）全丢，产物照样交付，属于内容缺失。
-    #   现在按「无缓存比例」分级：
-    #     ≤5%  正常（新图在分片还没跑完时 merge，属合法增量）
-    #     5-30% 告警（记进 knownDiff，不阻断）
-    #     >30%  判失败（内容大面积缺失，拒绝交付残缺产物）
+    #   2026-11-23 先按「无缓存比例」分级（≤5% 正常 / 5-30% 告警 / >30% 判失败），
+    #   2026-12-13 起取消分级，见下方根因修复。
     _ft_total = n_ft + n_nocache
     _ft_miss_rate = (n_nocache / _ft_total) if _ft_total else 0.0
     log(
         f"[merge-summary] fullText 还原 {n_ft}/{_ft_total} 张"
         f"（其中按 rowCount 截断 {n_trunc} 张，无缓存 {n_nocache} 张，"
         f"缺失率 {_ft_miss_rate * 100:.1f}%；"
+        f"识别失败 {n_ocr_failed} 张；"
         f"另有 {n_cache_skipped} 张命中 OCR 缓存索引**主动跳过下载**（有识别结果，非缺失）；"
         f"{n_not_downloaded} 张图未下载，归防线2 判定，不计入本缺失率）"
     )
+    # ⚠ 2026-12-13 根因修复：原来的「缺失率 > 30% 才判失败、5%~30% 只告警」在 summary 模式下
+    #   是漏洞 —— merge 不做 OCR，任何一张「有文件但没结果」都是真缺失，没有「合法增量」；
+    #   而 forum.process_media 因时间预算跳过批次时只把图标成 not_processed，
+    #   注释里说的「do_shard 把 skippedBatches 写进 unfinished」从未实现（runner.py 零引用）
+    #   → 截断不到 30% 的档位会带着没识别的图通过并发布。
+    #   现在：无结果 / 识别失败只要有 1 张就判不通过，与防线2「能下到却没下」同一口径
+    #   （正常档位这两项恒为 0：12-12 五档实测三源均为 0）。
     # 注意：此处 passed 尚未定义（防线段在更后面才 `passed = True`），
-    # 所以这里只置一个标志，等防线段再合并进 passed。
+    # 所以只置一个标志，等防线段再合并进 passed。
     _ft_failed = False
-    if _ft_total and _ft_miss_rate > 0.30:
+    if n_nocache or n_ocr_failed:
         log(
-            f"[merge-summary] ❌ fullText 缺失率 {_ft_miss_rate * 100:.1f}% > 30%"
-            f"（{n_nocache}/{_ft_total} 张图无 OCR 缓存）→ 图内文字大面积缺失，拒绝交付"
+            f"[merge-summary] ❌ {n_nocache} 张图无 OCR 结果、{n_ocr_failed} 张图识别失败"
+            f" → 图内文字缺失，拒绝交付"
         )
         _ft_failed = True
-    elif _ft_total and _ft_miss_rate > 0.05:
-        log(
-            f"[merge-summary] ⚠ fullText 缺失率 {_ft_miss_rate * 100:.1f}%"
-            f"（{n_nocache}/{_ft_total}）→ 记入已知差异，不阻断"
-        )
 
     # ---------- ⑥ 纯函数链 ----------
     users = _scraper.build_users(merged)
@@ -4982,7 +5019,7 @@ def do_merge_summary(args) -> int:
     # （见 core.scraper.main / core.forum.run_forum_report / core.dahkg.run_dahkg_report）
     _sub = SOURCE_SUBDIR.get(source, "")
     _lottery_name = str((shard_metas[0] or {}).get("lotteryName") or "澳门")
-    _year = int((shard_metas[0] or {}).get("year") or 0) or 2026
+    _year = int((shard_metas[0] or {}).get("year") or 0) or _period.plan_period_year(period)
     _base = (out_root / _sub) if _sub else out_root
     out_dir = _base / f"{_lottery_name}_{_year}_{display}期"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -5068,7 +5105,7 @@ def do_merge_summary(args) -> int:
     log("[merge-summary] 已强制禁用图片下载与 OCR（merge 只汇总，不重采集）")
     try:
         text_report.write_text_report(
-            out_dir, merged, period=period, year=int(meta.get("year") or 0) or 2026,
+            out_dir, merged, period=period, year=int(meta.get("year") or 0) or _period.plan_period_year(period),
             generated_at=str(meta.get("generatedAt") or ""),
             lottery_name=_source.source_label(source),
             date_text=backfill.fallback_date(display),
@@ -5111,7 +5148,7 @@ def do_merge_summary(args) -> int:
     # 合并 ⑤ 段算出的 fullText 缺失判定（那段在 passed 定义之前，只能先存标志）
     if _ft_failed:
         passed = False
-        log("[merge-summary] ❌ fullText 缺失率超阈值 → 本轮判不通过")
+        log("[merge-summary] ❌ 有图无 OCR 结果或识别失败 → 本轮判不通过")
     period_check = _period.check_posts_period(merged, period)
     log(f"[防线4] 逐帖期号校验：检查 {period_check['checked']} 帖，错误 {period_check['wrongCount']} 个")
     if not period_check["passed"]:
@@ -5490,7 +5527,7 @@ def do_merge_summary(args) -> int:
         #   → 永远读不到 → 每轮都判「首次」→ 单调性检查从未生效。
         #   实测 run 45963991280 / 45969047428 两轮都打印「无上轮快照（首次）」。
         #   修法：统一用 _resolve_state_dir(args, work)。
-        _snap_path = _resolve_state_dir(args, work) / f"snapshot_{source}_{period}.json"
+        _snap_path = _resolve_state_dir(args, work) / f"snapshot_{source}_{_period.state_period_key(period)}.json"
         _prev_ids: set[int] = set()
         if _snap_path.exists():
             try:
@@ -5674,7 +5711,7 @@ def do_merge_summary(args) -> int:
             _hashes = plan.get("postHashes") or {}
             if _hashes:
                 _guard.save_json(
-                    _state_dir / f"hashsnapshot_{source}_{period}.json",
+                    _state_dir / f"hashsnapshot_{source}_{_period.state_period_key(period)}.json",
                     {
                         "period": period,
                         "updatedAt": _beijing_now_iso(),
@@ -5684,7 +5721,7 @@ def do_merge_summary(args) -> int:
                     },
                 )
                 log(
-                    f"[merge-summary] 已落盘内容指纹快照 hashsnapshot_{source}_{period}.json："
+                    f"[merge-summary] 已落盘内容指纹快照 hashsnapshot_{source}_{_period.state_period_key(period)}.json："
                     f"{len(_hashes)} 帖"
                 )
             else:
@@ -5734,7 +5771,7 @@ def do_merge_summary(args) -> int:
             _ids = sorted({int(_p.get("articleId") or 0) for _p in merged
                            if _p.get("articleId")})
             _guard.save_json(
-                _state_dir / f"snapshot_{source}_{period}.json",
+                _state_dir / f"snapshot_{source}_{_period.state_period_key(period)}.json",
                 {
                     "source": source,
                     "period": period,
@@ -5744,7 +5781,7 @@ def do_merge_summary(args) -> int:
                     "ids": _ids,
                 },
             )
-            log(f"[merge-summary] 已落盘帖 id 快照 snapshot_{source}_{period}.json：{len(_ids)} 帖")
+            log(f"[merge-summary] 已落盘帖 id 快照 snapshot_{source}_{_period.state_period_key(period)}.json：{len(_ids)} 帖")
         except Exception as _exc:  # noqa: BLE001
             log(f"[merge-summary] ⚠ 写帖 id 快照失败（不影响产物）：{type(_exc).__name__}: {_exc}")
     else:
@@ -6553,7 +6590,7 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--slot", default="",
-        help="档位（12:00/15:00/18:00/20:15/20:50），用于 PERIOD_LOCK_POLICY；空=不锁",
+        help="档位（12:00/15:00/18:00/19:50/20:35），用于 PERIOD_LOCK_POLICY；空=不锁",
     )
     parser.add_argument(
         "--period", type=int, default=0,

@@ -182,7 +182,7 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "") -> dict:
     if _slots_env:
         _SLOT_WHITELIST = tuple(s for s in _slots_env.split() if s)
     else:
-        _SLOT_WHITELIST = ("12:00", "15:00", "18:00", "19:50", "20:40")
+        _SLOT_WHITELIST = ("12:00", "15:00", "18:00", "19:50", "20:35")
     # ② 治理存量：清掉历史混入的非五档条目
     _before_clean = len(_slot_list)
     _slot_list = [s for s in _slot_list if str(s) in _SLOT_WHITELIST]
@@ -226,6 +226,16 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "") -> dict:
 
 
 def _period_no(name: str) -> int:
+    """`澳门_2026_317期` → 2026317（年份 + 期号）。
+
+    ⚠ 2026-12-13：原来只取期号 317，短期号每年从 001 重新开始，
+    1 月里 manifest 的期列表会乱序（001 排在 365 前面）。
+    """
+    from ._cleanup import _PERIOD_NAME_RE
+
+    m = _PERIOD_NAME_RE.search(name)
+    if m:
+        return int(m.group(1)) * 1000 + int(m.group(2))
     digits = "".join(c for c in name.split("_")[-1] if c.isdigit())
     return int(digits or 0)
 
