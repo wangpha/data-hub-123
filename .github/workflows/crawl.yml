@@ -3209,17 +3209,24 @@ jobs:
         run: |
           # 2026-12-13：GitHub 对带过期时间的令牌会在响应头里给出到期时刻（UTC）。
           #   令牌一过期，每一档的 publish 都会失败 —— 提前知道到期日，比当天才发现强。
-          #   日志里只出现到期时间，不出现令牌本身。
+          #   日志里只出现到期时间，不出现令牌本身。本步排在推送之后，任何出错都只打一行，绝不让 job 失败。
           _exp=$(curl -sS -D - -o /dev/null --max-time 20 \
                    -H "Authorization: Bearer $DATA_TOKEN" https://api.github.com/user 2>/dev/null \
-                 | tr -d '\r' | awk 'tolower($1)=="github-authentication-token-expiration:" {print $2}' | head -1)
-          if [ -z "$_exp" ]; then
+                 | tr -d '\r' | awk 'tolower($1)=="github-authentication-token-expiration:" {print $2}' | head -1 \
+                 || true)
+          if [ -z "${_exp:-}" ]; then
             echo "[publish] HUB_DATA_TOKEN 到期时间：接口未返回（不过期的令牌就是这样）"
           else
-            _left=$(( ( $(date -u -d "$_exp" +%s) - $(date -u +%s) ) / 86400 ))
-            echo "[publish] HUB_DATA_TOKEN 到期时间：$_exp（剩 ${_left} 天）"
-            if [ "$_left" -lt 30 ]; then
-              echo "::warning::数据仓令牌 HUB_DATA_TOKEN 将在 ${_left} 天后过期（$_exp）。过期后每一档都无法发布，请尽快在仓库 Secrets 里换成新令牌"
+            _now=$(date -u +%s)
+            _then=$(date -u -d "$_exp" +%s 2>/dev/null || echo "")
+            if [ -z "$_then" ]; then
+              echo "[publish] HUB_DATA_TOKEN 到期时间：接口返回了但解析不了（$_exp）"
+            else
+              _left=$(( (_then - _now) / 86400 ))
+              echo "[publish] HUB_DATA_TOKEN 到期时间：$_exp（剩 ${_left} 天）"
+              if [ "$_left" -lt 30 ]; then
+                echo "::warning::数据仓令牌 HUB_DATA_TOKEN 将在 ${_left} 天后过期（$_exp）。过期后每一档都无法发布，请尽快在仓库 Secrets 里换成新令牌"
+              fi
             fi
           fi
       - name: 上传合并结果
