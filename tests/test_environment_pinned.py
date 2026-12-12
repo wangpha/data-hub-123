@@ -51,3 +51,32 @@ def test_publish_logs_token_expiry():
     code = _code(_WF / "crawl.yml")
     assert "github-authentication-token-expiration" in code
     assert "HUB_DATA_TOKEN 到期时间" in code
+
+
+def _alarm_function(name: str) -> str:
+    import yaml
+
+    doc = yaml.safe_load((_WF / "alarm.yml").read_text(encoding="utf-8"))
+    main_ = next(s for s in doc["jobs"]["alarm"]["steps"] if "闹钟主循环" in s["name"])["run"]
+    lines = main_.splitlines()
+    i = next(k for k, ln in enumerate(lines) if ln.strip() == f"{name}() {{")
+    out, depth = [], 0
+    for ln in lines[i:]:
+        out.append(ln)
+        depth += ln.count("{") - ln.count("}")
+        if depth == 0 and ln.strip().endswith("}"):
+            break
+    return "\n".join(ln for ln in out if not ln.strip().startswith("#"))
+
+
+def test_alarm_selftest_sets_every_variable_the_functions_read():
+    """闹钟函数 2026-12-07 改用 REPO_SLUG，自测脚本没同步 → 自测从那天起一直失败
+    （`REPO_SLUG: unbound variable`），安全网等于没有。函数以后再读新变量，这里先报。"""
+    selftest = (_WF / "_alarm_selftest.yml").read_text(encoding="utf-8")
+    set_by_selftest = set(re.findall(r"\b([A-Z_][A-Z0-9_]*)=", selftest))
+    for name in ("has_newer", "spawn_relay"):
+        body = _alarm_function(name)
+        reads = set(re.findall(r"\$\{?([A-Z_][A-Z0-9_]*)", body))
+        assigns = set(re.findall(r"^\s*(?:local\s+)?([A-Z_][A-Z0-9_]*)=", body, flags=re.M))
+        missing = sorted(reads - assigns - set_by_selftest)
+        assert missing == [], f"{name} 读取了自测脚本没设置的变量：{missing}"
