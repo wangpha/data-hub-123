@@ -137,6 +137,48 @@ def test_manifest_period_order_crosses_the_year():
     ]
 
 
+def test_publish_store_runs_the_way_production_starts_it():
+    """线上是 `python cloud/publish_store.py`（按路径启动，没有父包）。
+
+    2026-12-13 真机 run 49012739331：`_period_no` 里写了相对导入，
+    以包方式 import 的单测全过，线上 publish 每一档都 ImportError。
+    这里按线上的启动方式和环境变量真跑一遍自带自检。
+    """
+    import os
+    import subprocess
+
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    r = subprocess.run(
+        [sys.executable, "cloud/publish_store.py", "--selftest"],
+        cwd=_REPO, capture_output=True, text=True, timeout=300,
+        encoding="utf-8", errors="replace", env=env,
+    )
+    assert r.returncode == 0, f"publish_store.py 按路径启动失败：\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}"
+    assert "自检通过" in r.stdout, r.stdout[-500:]
+
+
+def test_path_started_scripts_have_no_relative_imports():
+    """workflow 里按路径启动的脚本（`python cloud/x.py`，不是 `-m`）不能有相对导入。
+
+    上一条的通用形态：以后再往这类文件里写 `from .x import` 就在这里拦住。
+    """
+    import re
+
+    invoked = set()
+    pat = re.compile(r"python3?\s+(?:-\S+\s+)*((?:cloud/)?[A-Za-z0-9_]+\.py)\b")
+    for wf in sorted((_REPO / ".github" / "workflows").glob("*.yml")):
+        for m in pat.finditer(wf.read_text(encoding="utf-8")):
+            if (_REPO / m.group(1)).is_file():
+                invoked.add(m.group(1))
+    assert "cloud/publish_store.py" in invoked, invoked
+    for rel in sorted(invoked):
+        bad = [
+            ln.strip() for ln in (_REPO / rel).read_text(encoding="utf-8").splitlines()
+            if re.match(r"\s*(from\s+\.|import\s+\.)", ln)
+        ]
+        assert not bad, f"{rel} 按路径启动，不能有相对导入：{bad}"
+
+
 # ---------------------------------------------------------------- 4. 计划里带上年份（给 workflow 建目录用）
 def test_plan_json_carries_period_year():
     """workflow 的目录名 `澳门_<年>_<期>期` 必须用计划里的年份，不能再写死 2026。"""

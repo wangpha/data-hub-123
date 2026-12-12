@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _cleanup import _PERIOD_NAME_RE  # noqa: E402
 from pack_period import pack, unpack  # noqa: E402
 
 # 档位判定统一用北京时间（与 workflow 里 `TZ=Asia/Shanghai date` 完全一致）。
@@ -230,9 +231,11 @@ def _period_no(name: str) -> int:
 
     ⚠ 2026-12-13：原来只取期号 317，短期号每年从 001 重新开始，
     1 月里 manifest 的期列表会乱序（001 排在 365 前面）。
-    """
-    from ._cleanup import _PERIOD_NAME_RE
 
+    ⚠ 2026-12-13：本文件线上是 `python cloud/publish_store.py` 按脚本启动的，
+    没有父包，函数里写相对导入会直接 ImportError（真机 run 49012739331 的
+    publish 步骤就是这么挂的）。所以 _PERIOD_NAME_RE 在文件顶部按脚本方式导入。
+    """
     m = _PERIOD_NAME_RE.search(name)
     if m:
         return int(m.group(1)) * 1000 + int(m.group(2))
