@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -308,6 +309,16 @@ def test_publish_passes_the_gate_date_to_publish_store():
     publish = _job("Job13 publish")
     step = next(s for s in publish["steps"] if "publish_store.py" in str(s.get("run", "")))
     assert 'export HUB_SLOT_DATE="${{ needs.gate.outputs.slot_date }}"' in step["run"]
+
+
+def test_every_gate_output_used_downstream_is_declared_on_the_job():
+    """回归：步骤里写了 `slot_date=…` 但作业的 outputs: 没声明 → needs.gate.outputs.slot_date 恒为空，
+    下游的「不属于今天不记账 / 不补触发」全部失效（真机 run 49043900739 实测）。"""
+    declared = set(_doc()["jobs"]["gate"]["outputs"])
+    used = set(re.findall(r"needs\.gate\.outputs\.([A-Za-z_][A-Za-z0-9_]*)", _CRAWL.read_text(encoding="utf-8")))
+    assert used <= declared, f"gate 作业没声明、却被下游引用的输出：{sorted(used - declared)}"
+    assert {"should_run", "slot", "slot_date"} <= declared
+    assert _doc()["jobs"]["gate"]["outputs"]["slot_date"] == "${{ steps.gate.outputs.slot_date }}"
 
 
 # ---------------------------------------------------------------- publish_store：档位日记在哪一天

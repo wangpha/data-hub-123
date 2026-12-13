@@ -411,6 +411,9 @@ jobs:
     outputs:
       should_run: ${{ steps.gate.outputs.should_run }}
       slot: ${{ steps.gate.outputs.slot }}
+      # ⚠ 2026-12-13：档位所属日。步骤里写了输出还不够，作业级必须在这里声明，
+      #   否则 needs.gate.outputs.slot_date 恒为空（首轮真机 run 49043900739 实测）。
+      slot_date: ${{ steps.gate.outputs.slot_date }}
     steps:
       # ==================================================================
       # ⚠ 2026-11-24 根因修复（第 3 次，run 45432052811 实测仍未续命）：
