@@ -5290,6 +5290,20 @@ def do_merge_summary(args) -> int:
         log(f"[merge] ⚠ 读 unfinished 清单失败（不影响本轮）：{type(_exc).__name__}: {_exc}")
         _unfinished_ids = []
     if _unfinished_ids:
+        # ⚠ 2026-12-13 根因修复（run 49105962144 实测：19:50 档 aocai 因 2 帖 unfinished
+        #   判不通过，而同一份日志上面已写明这 2 帖「源站已删/隐藏（不算漏帖）」）：
+        #   源站已删帖的详情接口无有效响应 → 任何分片都采不到、重采也采不到，
+        #   分片把它写进 unfinished 是保守行为，不是「分片没做完」。
+        #   合并段数量断言已用 probe_details 逐条求证过（_gone_deleted_ids），
+        #   这里先剔除这些已求证删帖再判，避免源站删帖把整档假判成失败。
+        _gone_unfinished = set(_unfinished_ids) & _gone_deleted_ids
+        if _gone_unfinished:
+            log(
+                f"[merge] 📌 unfinished 里 {len(_gone_unfinished)} 帖源站已删/隐藏、"
+                f"任何分片都采不到（不算未完成，已剔除）：{sorted(_gone_unfinished)[:10]}"
+            )
+            _unfinished_ids = [x for x in _unfinished_ids if x not in _gone_unfinished]
+    if _unfinished_ids:
         # ⚠ 2026-12-12（用户规则：分片没做完就是分片失败，merge 不接手、不推下一档）：
         #   原来这里只「如实报告」然后交给防线1 判，但被截断的帖不在产物的声明里，
         #   aocai 的防线1/2 都查不出来 → 整轮标 success 却缺帖

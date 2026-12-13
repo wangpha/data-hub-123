@@ -39,12 +39,19 @@ def test_merge_has_no_refetch_of_shard_leftovers():
 def test_unfinished_from_shards_fails_the_slot():
     src = _runner()
     i = src.index("_unfinished_ids = _collect_unfinished(work, source, log)")
-    block = src[i:i + 1500]
+    block = src[i:i + 3000]
     j = block.index("if _unfinished_ids:")
-    assert "passed = False" in block[j:j + 900], (
+    assert "本档判不通过；merge 只整合，不接手分片的采集" in block[j:j + 3000], (
         "分片留下未完成清单时，merge 必须直接把本档判不通过"
     )
-    assert "本档判不通过；merge 只整合，不接手分片的采集" in block[j:j + 900]
+    assert "passed = False" in block[j:j + 3000]
+    # 源站已删帖（详情接口无有效响应，任何分片都采不到、重采也采不到）不得把整档假判失败
+    # （run 49105962144 实测：19:50 档 aocai 2 帖被源站删除 → unfinished → 整档不发布）。
+    # 豁免必须用数量断言段已 probe_details 求证的 _gone_deleted_ids，且发生在判死之前。
+    assert "_gone_deleted_ids" in block[j:j + 3000]
+    assert block.index("_gone_deleted_ids", j) < block.index("passed = False", j), (
+        "先剔除已求证删帖，再对真未完成的判不通过"
+    )
 
 
 def test_shard_still_reports_what_it_left():
