@@ -5474,28 +5474,44 @@ def do_merge_summary(args) -> int:
             f"{_image_check.get('unrecoverableImages', 0)} / 源站取不到 "
             f"{_image_check.get('unavailableImages', 0)} / 无法确认 "
             f"{_image_check.get('unknownImages', 0)} / 源站波动交下一档 "
-            f"{_image_check.get('transientImages', 0)}  ← "
+            f"{_image_check.get('transientImages', 0)} / 源站持续不交付(OSS私有区) "
+            f"{_image_check.get('sourceDarkImages', 0)}  ← "
             f"{'通过' if _image_check.get('passed') else '不通过'}"
         )
-        _tr = int(_image_check.get("transientImages") or 0)
-        if _tr:
-            # 如实上报：交出去的是哪些图、什么原因（下一档本来就会全量重新下载没下到的图）
-            _tr_urls = {str(x.get("url") or "") for x in (_image_check.get("transient") or [])}
-            _tr_posts = sorted(
+
+        def _posts_holding(urls: set[str]) -> list[int]:
+            """这批图 URL 落在哪些帖里（正文图或回复图）。"""
+            return sorted(
                 {
                     int(p_.get("articleId") or 0)
                     for p_ in merged
                     if any(u in json.dumps(p_.get("images") or [], ensure_ascii=False)
                            or any(u in json.dumps(r_.get("images") or [], ensure_ascii=False)
                                   for r_ in (p_.get("replies") or []))
-                           for u in _tr_urls)
+                           for u in urls)
                 }
-            ) if _tr_urls else []
+            ) if urls else []
+
+        _tr = int(_image_check.get("transientImages") or 0)
+        if _tr:
+            # 如实上报：交出去的是哪些图、什么原因（下一档本来就会全量重新下载没下到的图）
+            _tr_urls = {str(x.get("url") or "") for x in (_image_check.get("transient") or [])}
+            _tr_posts = _posts_holding(_tr_urls)
             _tr_why = sorted({str(x.get("shardError") or "")[:40] for x in (_image_check.get("transient") or [])})
             log(
                 f"[防线2] 📌 {_tr} 张图因**源站瞬时故障**没下到（{_tr_why}），涉及帖 {_tr_posts[:10]} → "
                 + ("本档是当天最后一档，没有下一档可交 → 判不通过" if _is_final_slot
                    else "交下一档补（下一档会重新下载；不写台账、merge 不接手）")
+            )
+        # ⚠ 2026-12-13（真机 run 49119871540）：这类图不进任何失败项，汇总行里若不带它的数字，
+        #   103 张缺图就只剩逐张的 [求证图片] 日志，汇总看上去全绿 —— 静默放过。
+        _dk = int(_image_check.get("sourceDarkImages") or 0)
+        if _dk:
+            _dk_urls = {str(x.get("url") or "") for x in (_image_check.get("sourceDark") or [])}
+            log(
+                f"[防线2] 📌 {_dk} 张图**源站持续不交付**（图只在源站 OSS 私有区、签名交付 503；"
+                f"不是瞬时波动，重试和下一档同样取不到），涉及帖 {_posts_holding(_dk_urls)[:10]} → "
+                "记清单、不阻塞发布；publish 登记进 state/pending_dark.json，源站恢复后按期号补采重发"
             )
         # ⚠ 2026-11-25：把「不判失败」的几类也如实打出来，避免看起来像静默放过
         _np = int(_image_check.get("noDetailPostsCount") or 0)

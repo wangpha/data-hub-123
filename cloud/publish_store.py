@@ -53,6 +53,101 @@ def _beijing_ymd() -> str:
 
 NAME_MAP = {"大港澳": "dahkg", "澳彩交流": "aocai", "tuku": "tuku", "澳门": "tuku"}
 ARCHIVE_SUFFIX = ".tar.gz"
+#: 「源站持续不交付」的图的登记簿（数据仓 state/ 下）。见 update_dark_ledger。
+DARK_LEDGER = "pending_dark.json"
+
+
+def _latest_audit(incoming_logs: Path | None, key: str) -> dict:
+    """本轮该源 merge 落盘的审计（artifact 名带 run_id，目录里只有本轮的）；没有就返回 {}。"""
+    if incoming_logs is None:
+        return {}
+    try:
+        files = sorted(Path(incoming_logs).rglob(f"audit_{key}_*.json"))
+    except OSError:
+        return {}
+    if not files:
+        return {}
+    try:
+        data = json.loads(files[-1].read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def update_dark_ledger(
+    store: Path,
+    published: list[dict],
+    incoming_logs: Path | None,
+    slot: str = "",
+    slot_date: str = "",
+    log=print,
+) -> dict:
+    """把「源站持续不交付」的图按期登记进 state/pending_dark.json，补齐后销账。
+
+    为什么（2026-12-13 实证）：aocai 旧图床 api.mnvtp.com 的签名交付从凌晨起 503，
+    图只在源站 OSS 私有区（对象存在、匿名 403）。merge 把这类图单列 source_dark、不阻塞发布 ——
+    但封盘档之后当天没有下一档，明天各档只采新的一期：不登记的话这一期的这些图永远不会有人补。
+    源站恢复后按这里的登记补采重发；重发的那一轮若不再有这类图，对应条目自动销账。
+
+    只认本轮合并审计里的数字（checks.imagesReconcile.sourceDarkImages）：
+      · >0  → 登记 / 更新该期该源的条目（张数 + 一个样例 URL，供恢复探测用）
+      · =0  → 该期该源的条目销账
+      · 审计找不到或读不出来 → 不登记也不销账（不知道就不动），并打日志
+    """
+    state_dir = Path(store) / "state"
+    path = state_dir / DARK_LEDGER
+    raw = ""
+    ledger: dict = {}
+    if path.exists():
+        try:
+            raw = path.read_text(encoding="utf-8")
+            ledger = json.loads(raw)
+        except (OSError, ValueError):
+            ledger = {}
+    periods = ledger.get("periods")
+    if not isinstance(periods, dict):
+        periods = {}
+    for info in published:
+        key, period = str(info.get("key") or ""), str(info.get("period") or "")
+        audit = _latest_audit(incoming_logs, key)
+        if not audit:
+            log(f"[publish] {key}/{period}：没找到本轮合并审计 → {DARK_LEDGER} 不动（不登记也不销账）")
+            continue
+        try:
+            check = ((audit.get("checks") or {}).get("imagesReconcile")) or {}
+            count = int(check.get("sourceDarkImages") or 0)
+            samples = check.get("sourceDark") or []
+        except (AttributeError, TypeError, ValueError):
+            log(f"[publish] {key}/{period}：审计里的 imagesReconcile 读不出来 → {DARK_LEDGER} 不动")
+            continue
+        if count > 0:
+            sample = next(
+                (str(x.get("url") or "") for x in samples if isinstance(x, dict) and x.get("url")),
+                "",
+            )
+            periods.setdefault(period, {})[key] = {
+                "count": count,
+                "sample": sample,
+                "slot": slot,
+                "slotDate": slot_date,
+                "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            }
+            log(f"[publish] 📌 {key}/{period} 有 {count} 张图源站持续不交付 → 登记 {DARK_LEDGER}（源站恢复后补采重发）")
+        elif periods.get(period, {}).pop(key, None) is not None:
+            if not periods[period]:
+                del periods[period]
+            log(f"[publish] {key}/{period} 本轮已无源站持续不交付的图 → 从 {DARK_LEDGER} 销账")
+    new = {
+        "_note": "源站持续不交付的图（merge 日志「源站持续不交付」）：图只在源站 OSS 私有区、"
+                 "签名交付 503，我方取不到。源站恢复后按期号补采重发；重发后对应条目自动销账。",
+        "periods": periods,
+    }
+    text = json.dumps(new, ensure_ascii=False, indent=2)
+    if text != raw:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        log(f"[publish] {DARK_LEDGER} 已更新：{ {p: {k: v['count'] for k, v in s.items()} for p, s in periods.items()} }")
+    return new
 
 
 def key_for(artifact_name: str, period_dir: Path) -> str:
@@ -62,7 +157,8 @@ def key_for(artifact_name: str, period_dir: Path) -> str:
     return NAME_MAP.get(period_dir.parent.name, period_dir.parent.name or "unknown")
 
 
-def publish(incoming: Path, store: Path, log=print, slot: str = "") -> dict:
+def publish(incoming: Path, store: Path, log=print, slot: str = "",
+            incoming_logs: Path | None = None) -> dict:
     incoming = Path(incoming)
     store = Path(store)
     data = store / "data"
@@ -231,6 +327,13 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "") -> dict:
         f"manifest 已更新：{ {k: v['count'] for k, v in manifest.items()} }"
         f"；今日已完成档位={_slot_list}"
     )
+    # 源站持续不交付的图按期登记（源站恢复后补采重发）；出错只打日志，不让 publish 失败
+    try:
+        update_dark_ledger(
+            store, published, incoming_logs, slot=_slot_name, slot_date=_slot_date, log=log
+        )
+    except Exception as _exc:  # noqa: BLE001
+        log(f"[publish] ⚠ 更新 {DARK_LEDGER} 失败（不影响本轮发布）：{type(_exc).__name__}: {_exc}")
     return {"published": published, "manifest": manifest, "ok": True}
 
 
@@ -331,13 +434,20 @@ def main(argv=None) -> int:
     # ⚠ 2026-11-24：档位名（12:00/15:00/...），写进 manifest.completedSlots
     #   门控的自愈补跑靠它精确判断「该档跑过没」，不再用时间推导。
     ap.add_argument("--slot", default="", help="本次完成的档位名（如 12:00）")
+    # ⚠ 2026-12-13：本轮各源 merge 的运行日志与审计（run-* artifact 的下载目录）。
+    #   只用来读 audit_<源>_*.json 里的「源站持续不交付」张数，登记 pending_dark.json。
+    ap.add_argument("--incoming-logs", default=None,
+                    help="下载下来的 run-* 目录（读本轮合并审计用；不传则不登记也不销账）")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         return selftest()
     if not args.incoming or not args.store:
         ap.error("需要 --incoming 与 --store")
-    res = publish(Path(args.incoming), Path(args.store), slot=args.slot)
+    res = publish(
+        Path(args.incoming), Path(args.store), slot=args.slot,
+        incoming_logs=Path(args.incoming_logs) if args.incoming_logs else None,
+    )
     return 0 if res["ok"] else 1
 
 

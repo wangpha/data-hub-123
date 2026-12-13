@@ -51,7 +51,10 @@ class _Resp:
 @pytest.fixture(autouse=True)
 def _reset_baseline(monkeypatch):
     monkeypatch.setattr(rec, "_oss_probe_discriminates", None)
+    monkeypatch.setattr(rec, "_oss_target_allowed", None)
     monkeypatch.setattr("time.sleep", lambda s: None)
+    # 单测不碰网络：host 校验默认放行（需要「被拒」场景的测试自己覆盖）
+    monkeypatch.setattr(rec, "safe_probe_url", lambda u: (True, ""))
     yield
 
 
@@ -89,6 +92,40 @@ def _patch_probe(monkeypatch, head_code: int, get_code: int = 503):
     monkeypatch.setattr(rec, "safe_probe_url", lambda u: (True, ""))
     monkeypatch.setattr("requests.get", lambda url, **kw: _Resp(get_code))
     monkeypatch.setattr("requests.head", lambda url, **kw: _Resp(head_code))
+
+
+def test_oss_probe_host_goes_through_safe_probe_url(monkeypatch):
+    """OSS 探测与逐张求证走同一套 host 校验：host 不允许 → 不发任何请求、不判别。"""
+    seen: list[str] = []
+    heads = []
+
+    def fake_head(url, **kw):
+        heads.append(url)
+        return _Resp(404)
+
+    monkeypatch.setattr(rec, "safe_probe_url", lambda u: (seen.append(u) or (False, "非源站域名")))
+    monkeypatch.setattr("requests.head", fake_head)
+    assert rec._oss_state_is_discriminative() is False
+    assert rec._oss_delivery_state(V27) == "opaque"
+    assert heads == [], "host 被拒时不得向 OSS 发请求"
+    assert seen and all(u.startswith(rec._OSS_DELIVERY_BASE) for u in seen)
+    assert len(seen) == 1, "host 校验只做一次并缓存"
+
+
+def test_oss_probe_host_checked_once_when_allowed(monkeypatch):
+    checks: list[str] = []
+    heads: list[str] = []
+
+    def fake_head(url, **kw):
+        heads.append(url)
+        return _Resp(403) if HASH in url else _Resp(404)
+
+    monkeypatch.setattr(rec, "safe_probe_url", lambda u: (checks.append(u) or (True, "")))
+    monkeypatch.setattr("requests.head", fake_head)
+    assert rec._oss_state_is_discriminative() is True
+    assert rec._oss_delivery_state(V27) == "exists"
+    assert checks == [f"{rec._OSS_DELIVERY_BASE}/"], "只校验固定 host 一次，不逐张解析 DNS"
+    assert len(heads) == 2, "对照一次 + 这张图一次"
 
 
 def test_probe_5xx_with_existing_oss_object_is_source_dark(monkeypatch):
@@ -141,14 +178,36 @@ def test_source_dark_is_counted_but_does_not_block():
     k = block.index("elif shard_error_is_transient(_err):", j)
     assert j < k, "source_dark 必须先于 transient 判：分片记录的一定是 503，会被覆盖"
     assert "source_dark_total += 1" in block[j:k]
-    passed = src[src.index('"passed": (', src.index("def reconcile_images")):]
-    passed = passed[:passed.index("),", passed.index("final_slot") + 200)]
+    p0 = src.index('"passed": (', src.index("def reconcile_images"))
+    passed = src[p0:src.index("\n        ),", p0)]
+    assert "transient_total == 0" in passed, "切片必须真的落在 passed 的条件式上"
     assert "source_dark" not in passed, "source_dark 不得进入任何失败项（否则末档永远发不出包）"
     assert '"sourceDarkImages": source_dark_total' in src, "必须回传数字供日志上报"
 
 
 def test_runner_reports_source_dark_explicitly():
-    """不许静默：merge 日志必须打「源站持续不交付(OSS私有区) N」和清单。"""
+    """不许静默：线上 merge 走的是**摘要模式**那一处防线2 日志，张数和明细必须打在那里。
+
+    ⚠ 2026-12-13 真机 run 49119871540：103 张全判 source_dark，但那次改动只改了 legacy do_run
+    那一处日志，摘要模式的汇总行是「…源站波动交下一档 0 ← 通过」，看上去全绿。
+    """
     runner = (_REPO / "cloud" / "runner.py").read_text(encoding="utf-8")
-    assert "源站持续不交付(OSS私有区)" in runner
+    # 摘要模式：reconcile_images(... final_slot=_is_final_slot) 之后的那一处
+    i = runner.index("final_slot=_is_final_slot,")
+    block = runner[i:i + 6000]
+    j = block.index("[防线2] 图片对账：声明")
+    head = block[j:j + 900]
+    assert "源站持续不交付(OSS私有区)" in head and "_image_check.get('sourceDarkImages', 0)" in head
+    assert "张图**源站持续不交付**" in block, "必须有带涉及帖的明细行"
+    assert "pending_dark.json" in block, "明细行要指明去向（publish 登记、恢复后补采重发）"
+    # legacy do_run 那一处同样带着
+    k = runner.index("def do_run(") if "def do_run(" in runner else 0
+    assert "源站持续不交付(OSS私有区)" in runner[k:][runner[k:].index("[防线2] 图片对账：声明"):][:900]
     assert '"源站持续不交付（只在 OSS 私有区、签名交付 503）", "sourceDark"' in runner
+
+
+def test_workflow_passes_merge_audits_to_publish():
+    """登记簿的数字来自合并审计：publish 必须拿到 run-* artifact 的下载目录，否则永远不登记。"""
+    wf = (_REPO / ".github" / "workflows" / "crawl.yml").read_text(encoding="utf-8")
+    i = wf.index("python cloud/publish_store.py --incoming work/incoming --store work/store")
+    assert "--incoming-logs work/incoming-logs" in wf[i:i + 300]

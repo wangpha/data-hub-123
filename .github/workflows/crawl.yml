@@ -3222,7 +3222,7 @@ jobs:
           export HUB_SLOT_DATE="${{ needs.gate.outputs.slot_date }}"
           echo "本次档位 = ${SLOT:-（空）}（档位日 ${HUB_SLOT_DATE:-今天}）"
           python cloud/publish_store.py --incoming work/incoming --store work/store \
-            --slot "$SLOT" 2>&1 | tee work/publish_store.log
+            --incoming-logs work/incoming-logs --slot "$SLOT" 2>&1 | tee work/publish_store.log
 
       - name: 保存日志到数据仓（保留最近 30 份）
         working-directory: repo

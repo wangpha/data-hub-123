@@ -37,33 +37,47 @@ _V27_IMG_RE = re.compile(
     r"^https?://api\.mnvtp\.com/IMService/forumimg/v27-([0-9a-fA-F]{32})\.jpg$"
 )
 _OSS_DELIVERY_BASE = "https://lhzs-tk2.oss-cn-beijing.aliyuncs.com/pic/im-delivery-v1"
+#: 只用来触发 host 校验的样例地址（hash 不对应任何真实图）
+_V27_PROBE_URL = "https://api.mnvtp.com/IMService/forumimg/v27-" + "0" * 32 + ".jpg"
 _oss_probe_discriminates: bool | None = None
+_oss_target_allowed: bool | None = None
+
+
+def _oss_delivery_target(url: str) -> str | None:
+    """旧图床 URL → OSS 私有交付区里的对象地址；不是这个形态就返回 None。
+
+    host 只校验一次（和逐张求证走同一个 safe_probe_url：协议 / 域名白名单 / 解析后 IP 边界）。
+    """
+    global _oss_target_allowed
+    m = _V27_IMG_RE.match(url)
+    if not m:
+        return None
+    if _oss_target_allowed is None:
+        _oss_target_allowed = safe_probe_url(f"{_OSS_DELIVERY_BASE}/")[0]
+    if not _oss_target_allowed:
+        return None
+    return f"{_OSS_DELIVERY_BASE}/{m.group(1).lower()}.jpg"
 
 
 def _oss_delivery_state(url: str, timeout: float = 10.0) -> str:
     """aocai 旧图床的图，在源站 OSS 私有交付区里到底在不在。
 
     返回 "exists"（403，对象存在）/ "missing"（404，对象不存在）/
-         "opaque"（匿名无法区分存在性）/ "n/a"（不是 aocai 旧图床 URL）。
+         "opaque"（匿名无法区分存在性，或 host 不允许求证）/ "n/a"（不是 aocai 旧图床 URL）。
 
     为什么要有这一步（2026-12-13 实证，不是推测）：
-      源站从 12-13 凌晨起把新上传的回复图只放进 OSS 私有区，nginx 对
-      /IMService/forumimg/ 回 503 + X-Forum-Delivery: oss-only（签名交付故障），
-      明文 80 直连源站本地是 404（Tomcat 没这个文件）。这类图我方无凭据、无授权、
-      无备用通道，与「源站瞬时波动（下一档会恢复）」不是一回事。
-      混在一起会让末档零容忍把整天的发布全部卡死（源站可交付的数据也发不出去）。
+      源站从 12-13 凌晨起 /IMService/forumimg/ 一律回 503 + X-Forum-Delivery: oss-only
+      （签名交付故障），明文 80 直连源站本地是 404（Tomcat 没这个文件）；以前下成功过的旧图
+      现在同样 503。这类图我方无凭据、无授权、无备用通道，与「源站瞬时波动（下一档会恢复）」
+      不是一回事。混在一起会让末档零容忍把整天的发布全部卡死（源站可交付的数据也发不出去）。
     """
     import requests
 
-    m = _V27_IMG_RE.match(url)
-    if not m:
-        return "n/a"
+    target = _oss_delivery_target(url)
+    if target is None:
+        return "n/a" if not _V27_IMG_RE.match(url) else "opaque"
     try:
-        resp = requests.head(
-            f"{_OSS_DELIVERY_BASE}/{m.group(1).lower()}.jpg",
-            timeout=timeout,
-            allow_redirects=False,
-        )
+        resp = requests.head(target, timeout=timeout, allow_redirects=False)
         try:
             return "exists" if resp.status_code == 403 else (
                 "missing" if resp.status_code == 404 else "opaque"
@@ -85,6 +99,9 @@ def _oss_state_is_discriminative(timeout: float = 10.0) -> bool:
         return _oss_probe_discriminates
     import requests
 
+    if _oss_delivery_target(_V27_PROBE_URL) is None:
+        _oss_probe_discriminates = False
+        return False
     fake = os.urandom(16).hex()
     try:
         resp = requests.head(
