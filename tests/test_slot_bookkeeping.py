@@ -472,6 +472,15 @@ def test_publish_records_a_slot_dated_today(tmp_path):
     assert done == {"date": today, "slots": ["12:00", "21:55"]}, logs
 
 
+def test_rerun_dated_today_is_credited_to_the_slot(tmp_path):
+    """Job14 补触发出来的那一轮发布成功：档位名带「(补跑)」，记进 completedSlots 的是档位本身。"""
+    from datetime import datetime
+
+    today = datetime.now(BJ).strftime("%Y-%m-%d")
+    done, logs = _publish_once(tmp_path, "rerun", "21:55(补跑)", today, {"date": today, "slots": ["12:00"]})
+    assert done == {"date": today, "slots": ["12:00", "21:55"]}, logs
+
+
 def test_publish_without_a_date_behaves_as_before(tmp_path):
     from datetime import datetime
 
