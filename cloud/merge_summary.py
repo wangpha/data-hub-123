@@ -95,6 +95,7 @@ def build_merged_meta(
     images_unique: int,
     timings: dict,
     expected_override: int | None = None,
+    carried_posts: int = 0,
 ) -> dict:
     """按三类规则重建全量 run_meta。
 
@@ -104,6 +105,7 @@ def build_merged_meta(
     · scan 用 plan 的值（不求和）
 
     若 plan 给了 expectedPosts 且与合并后帖数不符 → SystemExit（不许静默出产物）。
+    `carried_posts`：其中有多少帖是「上一版已发布、本轮源站列表不再给出、原样保留」的（不算 plan 之后的新帖）。
     """
     tpl = dict(template or {})
     period = int((plan or {}).get("period") or tpl.get("period") or 0)
@@ -150,8 +152,9 @@ def build_merged_meta(
             )
         print(
             f"[merge-summary] ✅ 汇总 {len(merged_posts)} 帖 = plan 预期 {expected} 帖"
-            f" + 新帖 {len(merged_posts) - expected} 帖（plan 生成后源站新增，已实时收全；"
-            f"帖子 ID 唯一 {_unique} 个）",
+            f" + 新帖 {len(merged_posts) - expected - carried_posts} 帖（plan 生成后源站新增，已实时收全；"
+            + (f" + 上一版已发布、原样保留 {carried_posts} 帖；" if carried_posts else "")
+            + f"帖子 ID 唯一 {_unique} 个）",
             flush=True,
         )
 

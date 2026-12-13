@@ -4408,6 +4408,107 @@ def _iter_images(post: dict):
                 yield im
 
 
+#: 图片下载成功的状态（与 _reconcile.reconcile_images 判定「下载状态异常」的口径相同）。
+_IMAGE_OK_STATUS = ("exists", "downloaded", "cached")
+
+
+def _published_posts(store: Path | None, source: str, period_dir: str) -> list[dict] | None:
+    """数据仓里这一期这个源**已发布**的包里的帖子；这一期还没发布过返回 None。
+
+    包在数据仓的 data/<源>/<期目录>.tar.gz。合并作业对数据仓只稀疏检出了 state/，本地没有包的内容：
+    数据仓是 git 仓时先用 ls-tree 确认这个包在不在（只读目录树，不取包），在的话再按对象号只取这一个包；
+    数据仓不是 git 仓（本地自测的目录）就直接读磁盘上的文件。
+    """
+    if store is None:
+        return None
+    import io as _io
+    import subprocess as _sub
+    import tarfile as _tar
+
+    def posts_in(t) -> list[dict]:
+        for member in t:
+            if member.name == "posts.json" or member.name.endswith("/posts.json"):
+                data = json.loads(t.extractfile(member).read().decode("utf-8"))
+                posts = data if isinstance(data, list) else (data.get("posts") or [])
+                return [p for p in posts if isinstance(p, dict)]
+        raise RuntimeError(f"data/{source}/{period_dir}.tar.gz 里没有 posts.json")
+
+    rel = f"data/{source}/{period_dir}.tar.gz"
+    if (store / ".git").exists():
+        def git(*args: str) -> bytes:
+            r = _sub.run(["git", "-C", str(store), *args], capture_output=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"git {args[0]} 退出码 {r.returncode}："
+                                   f"{r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+            return r.stdout
+
+        entry = git("ls-tree", "-z", "HEAD", "--", rel)
+        if not entry:
+            return None
+        blob = entry.split(b"\0")[0].split(b"\t")[0].split()[2].decode()
+        with _tar.open(fileobj=_io.BytesIO(git("cat-file", "blob", blob)), mode="r:gz") as t:
+            return posts_in(t)
+    archive = store / rel
+    if not archive.exists():
+        return None
+    with _tar.open(archive, "r:gz") as t:
+        return posts_in(t)
+
+
+def _carry_published_posts(merged: list[dict], published: list[dict] | None, source: str, period: int,
+                           work: Path, ocr_rows: dict, log) -> tuple[list[dict], int]:
+    """把「上一版已发布、本轮产物里没有」的帖原样加到产物末尾，返回 (加进去的帖, 补回并识别的图数)。
+
+    加进去的帖里如果有当时没下到的图，用分片收尾补下的同一个函数（retry_transient_images）各再下一次：
+    补回的图当场识别，识别结果的行写进 ocr_rows（合并据此还原图内文字）；仍取不到的如实交防线2 分类。
+    图片与识别缓存写在工作目录的 carry/<源>/ 下，不写进产物目录 —— 产物目录里的图片文件会被数进 imageCount。
+    """
+    if not published:
+        return [], 0
+    have: set[int] = set()
+    for p in merged:
+        try:
+            have.add(int(p.get("articleId") or 0))
+        except (TypeError, ValueError):
+            continue
+    carried: list[dict] = []
+    for p in published:
+        try:
+            aid = int(p.get("articleId") or 0)
+        except (TypeError, ValueError):
+            continue
+        if aid and aid not in have:
+            have.add(aid)
+            carried.append(p)
+    if not carried:
+        return [], 0
+    failed = sum(1 for p in carried for im in _iter_images(p)
+                 if str(im.get("downloadStatus") or "") not in _IMAGE_OK_STATUS)
+    rescued = 0
+    if failed:
+        from core import scraper as _scraper
+
+        home = work / "carry" / source
+        res = _scraper.retry_transient_images(carried, home, home / ".cache", period, workers=8, delay=0.0)
+        rescued = int(res.get("rescued") or 0)
+        # 主结果排最后写入：同一张图还有按颜色通道重识别的变体缓存（<sha>.red.json 等），行以主结果为准
+        cache = home / ".cache" / "ocr"
+        for f in sorted(cache.glob("*.json"), key=lambda f: (f.name.count(".") == 1, f.name)):
+            try:
+                d = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            img = str((d or {}).get("image") or "").replace("\\", "/")
+            if img and "/images/" in img:
+                ocr_rows[img.split("/images/", 1)[-1]] = d.get("rows") or []
+        log(f"[merge-summary] 保留的帖里有 {failed} 张图当时没下到 → 收尾补下 {res.get('urls', 0)} 张，"
+            f"补回并识别 {rescued} 张，其余如实交防线2 分类")
+    merged.extend(carried)
+    log(f"[merge-summary] 上一版已发布 {len(published)} 帖：其中 {len(published) - len(carried)} 帖本轮已重采，"
+        f"源站列表不再给出、原样保留 {len(carried)} 帖 → 共 {len(merged)} 帖")
+    return carried, rescued
+
+
 #: 图片有本地文件、但识别没做成的 ocr.status。
 #:   error            重试 3 轮仍抛异常
 #:   not_downloaded   文件落盘了但 OCR 没跑（tuku 批次超时后下载线程回写 localPath）
@@ -4894,6 +4995,24 @@ def do_merge_summary(args) -> int:
             #   这些帖下一档本来就会处理。所以直接判不通过，原因回分片侧去查。
             raise SystemExit(41)
 
+    # ---------- ③b 上一版已发布的帖不许少 ----------
+    # ⚠ 2026-12-14 根因修复：同一期一天发五次，每次都是重采整期再发布，后一档的包直接覆盖前一档的。
+    #   源站在两档之间删帖后，后一档的包就比前一档少帖 —— 已经采到并发布过的内容从数据仓里消失。
+    #   实测 347 期 aocai：末档发布 1041 帖，之后源站又删了 12 帖，再采一次只剩 1029 帖。
+    #   分片只处理源站列表还在给出的帖，已删的帖抓不到，只能从上一版已发布的包里原样保留。
+    #   读不到上一版的包就无从保证「不许少」，不带着这个缺口往下走。
+    _store = Path(args.state).resolve().parent if getattr(args, "state", "") else None
+    _pub_lottery = str((shard_metas[0] or {}).get("lotteryName") or "澳门")
+    _pub_year = int((shard_metas[0] or {}).get("year") or 0) or _period.plan_period_year(period)
+    _prev_ids: set[int] = set()
+    try:
+        _published = _published_posts(_store, source, f"{_pub_lottery}_{_pub_year}_{display}期")
+    except Exception as _exc:  # noqa: BLE001 - 读失败要让合并失败，这里只为把原因写进日志
+        raise SystemExit(f"[merge-summary] ❌ 读上一版已发布的包失败：{type(_exc).__name__}: {_exc}") from _exc
+    if _published:
+        _prev_ids = {int(p.get("articleId") or 0) for p in _published if p.get("articleId")}
+    _carried, _carried_rescued = _carry_published_posts(merged, _published, source, period, work, ocr_rows, log)
+
     # ---------- ④ 排序（list.json 原始顺序）----------
     merged = _ms.order_posts_by_list(merged, list_order)
     for i, p in enumerate(merged, 1):
@@ -5018,6 +5137,10 @@ def do_merge_summary(args) -> int:
     claims, claim_stats = _scraper.collect_claims(merged, period)
     claims_sec = _time.time() - t_claims
     users = _scraper.attach_user_claims(users, claims)
+    if _carried_rescued:
+        # 补回的图可能带出新的预测：保留下来的帖，预测条数按合并重算后的预测列表更新
+        for _p in _carried:
+            _p["claimCount"] = len(_p.get("claims") or [])
     log(f"[merge-summary] users={len(users)} claims={len(claims)}（重跑 collect_claims {claims_sec:.2f}s）")
 
     # ---------- ⑦ meta（三类规则）----------
@@ -5086,6 +5209,7 @@ def do_merge_summary(args) -> int:
         #   所以必须在更早的地方把帖子数存进**独立变量**，不能用 locals() 兜底，
         #   否则传进去的是 Path 而不是 int。
         expected_override=_expected_posts_target,
+        carried_posts=len(_carried),
     )
 
     # ---------- ⑧ 写产物 ----------
@@ -5430,7 +5554,8 @@ def do_merge_summary(args) -> int:
                     continue
         _post_check = _reconcile.reconcile_posts(
             merged, _scan,
-            previous_ids=None,
+            # 上一版已发布里有的帖，本轮列表不再给出、详情求证源站已无 → 源站删帖（disappeared），不是幽灵帖
+            previous_ids=_prev_ids or None,
             probe=_probe,
             target_period=period,
             collect_started=None,
