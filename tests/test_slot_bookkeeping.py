@@ -5,17 +5,19 @@ python3）真跑 —— 时间由桩给定，所以断言不依赖跑测试的�
 
 1. 手动触发且 slot 留空 → 一律记 manual。
    原来 gate 会标成「最接近的已过档位」：keep_state 回写 state、publish 记进 completedSlots，
-   非常规时点的手动运行就绕过了「只有真实档位才记账」；21:35~21:54 之间还是把台账
-   推到新一期的入口。
+   非常规时点的手动运行就绕过了「只有真实档位才记账」。
 2. gate 输出档位属于哪一天（slot_date）：到点之后是今天，到点之前触发的（只能是手动跑）
    是昨天。publish 据此记账、keep_state 据此决定回不回写。
-3. 非末档的自愈补跑必须在末档前 WIN 分钟启动：源站 21:35 换期，之后才起跑的补跑
-   会把台账推到新一期。
+3. 非末档的自愈补跑最晚在下一档开始前 RERUN_LEAD 分钟启动：再晚起跑，分片会压到下一档的
+   准点轮上。末档（20:35，当天最后一档）之后没有档位，不限。
 4. 一轮里有作业失败 → 同一档位以「(补跑)」再触发一次，带原轮输入；补跑自身不连锁；
-   只补属于本轮启动日的档位（按启动日比，跨零点失败的封盘档仍补）；非末档过了截止不补。
+   只补属于本轮启动日的档位（按启动日比，跨零点失败的末档仍补）；非末档过了截止不补。
 5. 带「(补跑)」的触发（Job14 补触发出来的那一轮）不把「只剩 Watchdog / Job14 没退」的 run 算在跑
    （父 run 走到补触发时业务早已结束）；其它触发的判据不变。带「(补跑)」的触发在窗口内也保留原名
    （防连锁标记不能被闸门改掉）。
+
+⚠ 2026-12-13 晚：当天曾加过 21:55 封盘档，用户明确 20:35 是当天最后一档、再往后的数据不需要 → 撤掉。
+    下面凡是以「末档」为主角的用例，档位名都是 20:35。
 """
 from __future__ import annotations
 
@@ -180,19 +182,19 @@ def test_manual_trigger_without_slot_is_manual(tmp_path):
 
 
 def test_manual_trigger_before_the_slot_time_belongs_to_yesterday(tmp_path):
-    """白天手动跑 slot=21:55 补的是昨天那一档 → 档位日记在昨天，今晚真正的封盘档不受影响。"""
-    got, log = _run_gate(tmp_path, "21:55", "workflow_dispatch", _at(4, 0))
-    assert got == {"should_run": "1", "slot": "21:55", "slot_date": "2026-12-12"}, log
+    """白天手动跑 slot=20:35 补的是昨天那一档 → 档位日记在昨天，今晚真正的末档不受影响。"""
+    got, log = _run_gate(tmp_path, "20:35", "workflow_dispatch", _at(4, 0))
+    assert got == {"should_run": "1", "slot": "20:35", "slot_date": "2026-12-12"}, log
 
 
 def test_manual_trigger_after_the_slot_time_belongs_to_today(tmp_path):
-    got, _ = _run_gate(tmp_path, "21:55", "workflow_dispatch", _at(22, 0))
-    assert got == {"should_run": "1", "slot": "21:55", "slot_date": "2026-12-13"}
+    got, _ = _run_gate(tmp_path, "20:35", "workflow_dispatch", _at(22, 0))
+    assert got == {"should_run": "1", "slot": "20:35", "slot_date": "2026-12-13"}
 
 
 def test_manual_rerun_after_midnight_belongs_to_the_previous_day(tmp_path):
-    got, _ = _run_gate(tmp_path, "21:55(补跑)", "workflow_dispatch", _at(0, 30))
-    assert got["slot"] == "21:55(补跑)" and got["slot_date"] == "2026-12-12"
+    got, _ = _run_gate(tmp_path, "20:35(补跑)", "workflow_dispatch", _at(0, 30))
+    assert got["slot"] == "20:35(补跑)" and got["slot_date"] == "2026-12-12"
 
 
 @pytest.mark.parametrize("slot", ["verify", "manual", "   "])
@@ -202,8 +204,8 @@ def test_non_slot_names_belong_to_today(tmp_path, slot):
 
 
 def test_slot_name_with_spaces_is_trimmed(tmp_path):
-    got, log = _run_gate(tmp_path, " 21:55 ", "workflow_dispatch", _at(4, 0))
-    assert got == {"should_run": "1", "slot": "21:55", "slot_date": "2026-12-12"}, log
+    got, log = _run_gate(tmp_path, " 20:35 ", "workflow_dispatch", _at(4, 0))
+    assert got == {"should_run": "1", "slot": "20:35", "slot_date": "2026-12-12"}, log
 
 
 def test_time_shaped_name_outside_the_table_is_dated_by_its_clock_time(tmp_path):
@@ -214,30 +216,42 @@ def test_time_shaped_name_outside_the_table_is_dated_by_its_clock_time(tmp_path)
 
 
 # ---------------------------------------------------------------- 3. 自愈补跑的截止与末档
-def test_rerun_of_earlier_slots_stops_before_the_closing_slot(tmp_path):
-    """21:40：18:00 / 19:50 / 20:35 都没跑，但已过补跑截止（21:26）→ 不补，也不抢封盘档。"""
-    got, log = _run_gate(tmp_path, "", "schedule", _at(21, 40), completed=["12:00", "15:00"])
+def test_rerun_of_earlier_slots_stops_before_the_next_slot(tmp_path):
+    """20:30：18:00 / 19:50 都没跑，但都已过各自的补跑截止（19:40 / 20:25）→ 不补，也不抢 20:35 档。"""
+    got, log = _run_gate(tmp_path, "", "schedule", _at(20, 30), completed=["12:00", "15:00"])
     assert got == {"should_run": "0", "slot": "none"}, log
     assert "已过补跑截止" in log
 
 
+def test_1950_is_still_rerun_right_after_its_window(tmp_path):
+    """19:50 档 20:21 自愈检查：离下一档 20:35 还有 14 分钟（计划 3.5 分 + 分片 10 分够用）→ 照补。
+
+    ⚠ 原规则是「末档前 WIN 分钟」（末档还是 21:55 时 = 21:26）；末档改回 20:35 后照搬会变成
+    20:06 —— 19:50 档 20:07 才失败就永远补不了（12-13 实测准点轮 19:50:18 起跑、20:09:45 失败）。
+    """
+    got, log = _run_gate(tmp_path, "", "schedule", _at(20, 21), completed=["12:00", "15:00", "18:00"])
+    assert got == {"should_run": "1", "slot": "19:50(补跑)", "slot_date": "2026-12-13"}, log
+
+
 def test_rerun_before_the_cutoff_takes_the_earliest_unfinished_slot(tmp_path):
-    got, log = _run_gate(tmp_path, "", "schedule", _at(21, 10), completed=["12:00", "15:00"])
+    got, log = _run_gate(tmp_path, "", "schedule", _at(19, 30), completed=["12:00", "15:00"])
     assert got == {"should_run": "1", "slot": "18:00(补跑)", "slot_date": "2026-12-13"}, log
 
 
 def test_gate_reads_completed_slots_instead_of_the_publish_time(tmp_path):
     """回归：completedSlots 解析那一行曾因多一个右括号一直失败（报错被吞），
-    gate 实际在按「最后一次发布时间」倒推 —— 15:00 / 18:00 / 19:50 失败、20:35 成功发布后，
-    前三档全被判成「跑过」。现在必须按清单补最早的 15:00。"""
-    got, log = _run_gate(tmp_path, "", "schedule", _at(21, 10), completed=["12:00", "20:35"])
+    gate 实际在按「最后一次发布时间」倒推 —— 15:00 失败、之后发布过，15:00 就被判成「跑过」。
+    现在必须按清单补 15:00。"""
+    got, log = _run_gate(tmp_path, "", "schedule", _at(16, 10), completed=["12:00"])
     assert got == {"should_run": "1", "slot": "15:00(补跑)", "slot_date": "2026-12-13"}, log
     assert "manifest.completedSlots = date=2026-12-13" in log and "退回时间推导" not in log, log
 
 
-def test_closing_slot_is_rerun_after_its_window(tmp_path):
-    got, log = _run_gate(tmp_path, "", "schedule", _at(22, 40), completed=_slots()[:-1])
-    assert got == {"should_run": "1", "slot": "21:55(补跑)", "slot_date": "2026-12-13"}, log
+def test_last_slot_is_rerun_after_its_window(tmp_path):
+    """末档（20:35）之后没有档位 → 没有补跑截止：窗口过了、当晚任何时候触发都补。"""
+    for hour, minute in ((21, 10), (22, 40), (23, 33)):
+        got, log = _run_gate(tmp_path, "", "schedule", _at(hour, minute), completed=_slots()[:-1])
+        assert got == {"should_run": "1", "slot": "20:35(补跑)", "slot_date": "2026-12-13"}, log
 
 
 def test_nothing_to_do_when_every_slot_is_done(tmp_path):
@@ -266,14 +280,15 @@ _FINISHED_PARENT = [
 ]
 
 
-@pytest.mark.parametrize("minute", [5, 40], ids=["窗口内失败", "窗口外失败"])
+@pytest.mark.parametrize("minute", [50, 40], ids=["窗口内失败", "窗口外失败"])
 def test_retry_run_is_not_blocked_by_its_finished_parent(tmp_path, minute):
     """真机 run 49044928422：Job14 补触发的 run 被自己父 run 49043900739 拦下
     （父 run 只剩 Watchdog 没退，被数成「在跑」），全部 job skipped。"""
-    parent = ("99", "2026-12-13T13:55:05Z", _FINISHED_PARENT)
-    got, log = _run_gate(tmp_path, "21:55(补跑)", "workflow_dispatch", _at(22, minute), running=[parent])
+    hour = 20 if minute == 50 else 22
+    parent = ("99", "2026-12-13T12:55:05Z", _FINISHED_PARENT)
+    got, log = _run_gate(tmp_path, "20:35(补跑)", "workflow_dispatch", _at(hour, minute), running=[parent])
     assert "未完成 job 数（计入并发）= 0" in log
-    assert got == {"should_run": "1", "slot": "21:55(补跑)", "slot_date": "2026-12-13"}, log
+    assert got == {"should_run": "1", "slot": "20:35(补跑)", "slot_date": "2026-12-13"}, log
 
 
 @pytest.mark.parametrize("unfinished", [
@@ -283,15 +298,15 @@ def test_retry_run_is_not_blocked_by_its_finished_parent(tmp_path, minute):
     [("JobP 计划", "queued")],
 ])
 def test_run_still_on_a_collection_job_is_still_busy(tmp_path, unfinished):
-    other = ("98", "2026-12-13T13:55:05Z", unfinished + _FINISHED_PARENT)
-    got, log = _run_gate(tmp_path, "21:55(补跑)", "workflow_dispatch", _at(22, 5), running=[other])
+    other = ("98", "2026-12-13T12:55:05Z", unfinished + _FINISHED_PARENT)
+    got, log = _run_gate(tmp_path, "20:35(补跑)", "workflow_dispatch", _at(20, 50), running=[other])
     assert "未完成 job 数（计入并发）= 1" in log
     assert got == {"should_run": "0", "slot": "same-slot-running"}, log
 
 
 def test_run_that_started_later_blocks_an_out_of_window_retry(tmp_path):
     other = ("98", "2026-12-13T14:30:00Z", [("分片 tuku#0", "in_progress")])
-    got, log = _run_gate(tmp_path, "21:55(补跑)", "workflow_dispatch", _at(22, 40), running=[other])
+    got, log = _run_gate(tmp_path, "20:35(补跑)", "workflow_dispatch", _at(22, 40), running=[other])
     assert got == {"should_run": "0", "slot": "busy"}, log
 
 
@@ -315,7 +330,7 @@ def test_tail_job_prefixes_in_the_gate_match_real_job_names():
 
 
 def test_window_hit_keeps_the_rerun_marker(tmp_path):
-    """窗口内闸门原来把 21:55(补跑) 改写成 21:55：补跑轮再失败时它的 Job14 会把自己当准点轮，
+    """窗口内闸门原来把 12:00(补跑) 改写成 12:00：补跑轮再失败时它的 Job14 会把自己当成准点轮，
     「一档最多补触发一次」在窗口内就不成立。"""
     got, log = _run_gate(tmp_path, " 12:00(补跑) ", "workflow_dispatch", _at(12, 10))
     assert got == {"should_run": "1", "slot": "12:00(补跑)", "slot_date": "2026-12-13"}, log
@@ -381,7 +396,7 @@ def test_retry_carries_text_inputs(tmp_path):
     {"SLOT": ""},
     {"SLOT": "09:32"},
     {"SLOT": " 20:35"},
-    {"SLOT": "21:55", "SLOT_DATE": "2026-12-12"},  # 到点前手动跑的，补的是昨天那一档
+    {"SLOT": "20:35", "SLOT_DATE": "2026-12-12"},  # 到点前手动跑的，补的是昨天那一档
 ])
 def test_retry_does_not_chain(tmp_path, overrides):
     payload, log = _run_retry(tmp_path, **overrides)
@@ -390,31 +405,34 @@ def test_retry_does_not_chain(tmp_path, overrides):
 
 
 def test_retry_is_not_dispatched_after_the_cutoff_of_an_earlier_slot(tmp_path):
-    """与 gate 的自愈补跑同一条规则：源站 21:35 换期，非末档过了「末档前 WIN 分钟」不再补。"""
-    payload, log = _run_retry(tmp_path, SLOT="20:35", STUB_NOW_EPOCH=str(int(_at(21, 26).timestamp())))
+    """与 gate 的自愈补跑同一条规则：非末档最晚在下一档开始前 RERUN_LEAD 分钟（19:50 档 → 20:25）。
+    再晚起跑，分片会压到下一档的准点轮上。"""
+    payload, log = _run_retry(tmp_path, SLOT="19:50", STUB_NOW_EPOCH=str(int(_at(20, 25).timestamp())))
     assert payload is None, log
-    assert "已过补跑截止" in log
-    payload, log = _run_retry(tmp_path, SLOT="20:35", STUB_NOW_EPOCH=str(int(_at(21, 25).timestamp())))
+    assert "已过补跑截止" in log and "下一档 20:35 前" in log, log
+    payload, log = _run_retry(tmp_path, SLOT="19:50", STUB_NOW_EPOCH=str(int(_at(20, 24).timestamp())))
+    assert payload and payload["inputs"]["slot"] == "19:50(补跑)", log
+
+
+def test_last_slot_has_no_cutoff(tmp_path):
+    """末档（20:35）之后没有档位 → 没有补跑截止；换期之后也不采错期（计划阶段按档位所属日锁定期号）。"""
+    for hour, minute in ((20, 56), (21, 26), (22, 41), (23, 50)):
+        payload, log = _run_retry(tmp_path, SLOT="20:35", STUB_NOW_EPOCH=str(int(_at(hour, minute).timestamp())))
+        assert payload and payload["inputs"]["slot"] == "20:35(补跑)", (hour, minute, log)
+
+
+def test_last_slot_that_fails_after_midnight_is_still_redispatched(tmp_path):
+    """按本轮启动日比、不按「今天」比：末档的轮次跨过零点才失败，仍然要补。"""
+    payload, log = _run_retry(tmp_path, SLOT="20:35", SLOT_DATE="2026-12-13",
+                              RUN_STARTED_AT="2026-12-13T12:36:00Z",
+                              STUB_NOW_EPOCH=str(int(_at(0, 10, day=14).timestamp())))
     assert payload and payload["inputs"]["slot"] == "20:35(补跑)", log
 
 
-def test_closing_slot_has_no_cutoff(tmp_path):
-    payload, log = _run_retry(tmp_path, SLOT="21:55", STUB_NOW_EPOCH=str(int(_at(21, 26).timestamp())))
-    assert payload and payload["inputs"]["slot"] == "21:55(补跑)", log
-
-
-def test_closing_slot_that_fails_after_midnight_is_still_redispatched(tmp_path):
-    """按本轮启动日比、不按「今天」比：23:50 起跑的封盘档轮到 00:10 才失败，仍要补。"""
-    payload, log = _run_retry(tmp_path, SLOT="21:55", SLOT_DATE="2026-12-13",
-                              RUN_STARTED_AT="2026-12-13T15:50:00Z",
-                              STUB_NOW_EPOCH=str(int(_at(0, 10, day=14).timestamp())))
-    assert payload and payload["inputs"]["slot"] == "21:55(补跑)", log
-
-
 def test_retry_and_gate_use_the_same_cutoff_window():
-    gate_win = re.search(r"^\s*WIN=(\d+)\s*$", _gate_script("", "schedule"), re.M).group(1)
-    retry_win = re.search(r"^\s*WIN=(\d+)\s*$", _retry_script(), re.M).group(1)
-    assert gate_win == retry_win
+    gate_lead = re.search(r"^\s*RERUN_LEAD=(\d+)\s*$", _gate_script("", "schedule"), re.M).group(1)
+    retry_lead = re.search(r"^\s*RERUN_LEAD=(\d+)\s*$", _retry_script(), re.M).group(1)
+    assert gate_lead == retry_lead
 
 
 def test_publish_passes_the_gate_date_to_publish_store():
@@ -468,8 +486,8 @@ def test_publish_records_a_slot_dated_today(tmp_path):
     from datetime import datetime
 
     today = datetime.now(BJ).strftime("%Y-%m-%d")
-    done, logs = _publish_once(tmp_path, "today", "21:55", today, {"date": today, "slots": ["12:00"]})
-    assert done == {"date": today, "slots": ["12:00", "21:55"]}, logs
+    done, logs = _publish_once(tmp_path, "today", "20:35", today, {"date": today, "slots": ["12:00"]})
+    assert done == {"date": today, "slots": ["12:00", "20:35"]}, logs
 
 
 def test_rerun_dated_today_is_credited_to_the_slot(tmp_path):
@@ -477,26 +495,36 @@ def test_rerun_dated_today_is_credited_to_the_slot(tmp_path):
     from datetime import datetime
 
     today = datetime.now(BJ).strftime("%Y-%m-%d")
-    done, logs = _publish_once(tmp_path, "rerun", "21:55(补跑)", today, {"date": today, "slots": ["12:00"]})
-    assert done == {"date": today, "slots": ["12:00", "21:55"]}, logs
+    done, logs = _publish_once(tmp_path, "rerun", "20:35(补跑)", today, {"date": today, "slots": ["12:00"]})
+    assert done == {"date": today, "slots": ["12:00", "20:35"]}, logs
 
 
 def test_publish_without_a_date_behaves_as_before(tmp_path):
     from datetime import datetime
 
     today = datetime.now(BJ).strftime("%Y-%m-%d")
-    done, logs = _publish_once(tmp_path, "nodate", "21:55", None, {"date": today, "slots": []})
-    assert done == {"date": today, "slots": ["21:55"]}, logs
+    done, logs = _publish_once(tmp_path, "nodate", "20:35", None, {"date": today, "slots": []})
+    assert done == {"date": today, "slots": ["20:35"]}, logs
 
 
 def test_slot_from_another_day_leaves_todays_ledger_untouched(tmp_path):
-    """到点前手动跑的 21:55 发布了数据，也不能让今晚真正的封盘档变成「已跑过」。"""
+    """到点前手动跑的 20:35 发布了数据，也不能让今晚真正的末档变成「已跑过」。"""
     from datetime import datetime
 
     today = datetime.now(BJ).strftime("%Y-%m-%d")
-    done, logs = _publish_once(tmp_path, "other", "21:55", _OTHER_DAY, {"date": today, "slots": ["12:00"]})
+    done, logs = _publish_once(tmp_path, "other", "20:35", _OTHER_DAY, {"date": today, "slots": ["12:00"]})
     assert done == {"date": today, "slots": ["12:00"]}, logs
     assert any("不写入今天的 completedSlots" in line for line in logs), logs
+
+
+def test_retired_slot_name_is_not_recorded_and_is_cleaned_from_the_ledger(tmp_path):
+    """21:55 已不是档位：发布时不记，台账里残留的也要清掉（gate 的自愈补跑按清单逐个查档位名）。"""
+    from datetime import datetime
+
+    today = datetime.now(BJ).strftime("%Y-%m-%d")
+    done, logs = _publish_once(tmp_path, "retired", "21:55(补跑)", today,
+                               {"date": today, "slots": ["12:00", "21:55"]})
+    assert done == {"date": today, "slots": ["12:00"]}, logs
 
 
 def test_rerun_published_after_midnight_is_not_credited_to_the_new_day(tmp_path):

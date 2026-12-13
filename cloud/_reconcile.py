@@ -116,6 +116,18 @@ def _oss_state_is_discriminative(timeout: float = 10.0) -> bool:
     return bool(_oss_probe_discriminates)
 
 
+def _v27_only_in_private_delivery(url: str) -> bool:
+    """aocai 旧图床的图是不是「只在 OSS 私有交付区」：对象存在，且匿名取不到确实是因为私有。
+
+    判不了（不是这个形态 / 匿名区分不了存在性 / 对象不在 / 探测失败）一律 False，不猜。
+    """
+    return bool(
+        _V27_IMG_RE.match(url)
+        and _oss_state_is_discriminative()
+        and _oss_delivery_state(url) == "exists"
+    )
+
+
 # ---------------------------------------------------------------------------
 # 源站图片求证的安全边界（防 SSRF）
 # ---------------------------------------------------------------------------
@@ -1116,6 +1128,7 @@ def probe_image_urls(
     attempts: int = 3,
     workers: int = 24,
     hard_cap_sec: float = 240.0,
+    shard_errors: dict[str, str] | None = None,
 ) -> dict:
     """逐张向源站求证：这张没下载下来的图，到底是谁的问题。
 
@@ -1133,6 +1146,10 @@ def probe_image_urls(
     ⚠ 2026-12-12（用户规则：不许放宽阈值、不许把没完成的交给下一档）：
       后两类原来「记清单不阻塞」，再由 merge 写进跨档台账交下一档 —— 那是把问题往后排。
       现在没下到的图只有「源站确认已无此图」才算过；原因回分片侧去查。
+
+    `shard_errors`：分片记录的每张图下载失败原因（url → 原因），只用于一处判别 ——
+    图床求证超时 / 断开、而分片当时记的是图床明确回 5xx 的 aocai 旧图床图片，
+    再去 OSS 私有交付区求证（见 `_probe_one` 末尾）。不传则这一处照旧记 unknown。
     """
     import time as _time
 
@@ -1140,6 +1157,7 @@ def probe_image_urls(
 
     say = log or (lambda message: None)
     result: dict[str, dict] = {}
+    _shard_errors = shard_errors or {}
 
     def _probe_one(url: str) -> None:
         """求证单张图（并发执行体）。"""
@@ -1244,6 +1262,14 @@ def probe_image_urls(
                 if attempt < attempts:
                     _time.sleep(1.0 * attempt)
                     continue
+                # ⚠ 2026-12-13（真机 run 49126307011）：同一批源站不交付的图，图床这一次没回 503，
+                #   而是连接超时（ConnectTimeout ×3）。上面只在「图床回 5xx」时才去 OSS 私有交付区求证，
+                #   超时就直接记 unknown → 被归成「源站瞬时波动」→ 末档零容忍把整档判死（2 张）。
+                #   判「源站持续不交付」的证据是「对象只在 OSS 私有区」，它不依赖图床这次回不回 503。
+                #   前提是分片当时记下了图床明确回 5xx（源站在拒付，不是单纯的网络没通）；
+                #   分片记的是超时 / 断开的，证据不够，照旧记 unknown 判不通过。
+                if shard_error_is_server_error(_shard_errors.get(url) or "") and _v27_only_in_private_delivery(url):
+                    verdict = "source_dark"
         result[url] = {**detail, "kind": verdict}
         if verdict == "absent":
             say(f"[求证图片] absent {detail.get('httpStatus', '')} -> 源站已无此图（记清单，不判失败）：{url[-60:]}")
@@ -1251,6 +1277,8 @@ def probe_image_urls(
             say(
                 f"[求证图片] source_dark {detail.get('httpStatus', '')} -> 图只在源站 OSS 私有区"
                 f"（对象存在、匿名 403、签名交付 503），源站侧持续不交付，记清单：{url[-60:]}"
+                + (f"（求证时图床没回应：{detail['error']}；分片下载时源站回过 5xx）"
+                   if detail.get("error") else "")
             )
         elif verdict != "recoverable":
             say(f"[求证图片] {verdict} {detail.get('httpStatus', '')} -> 源站此刻取不到，本档不通过：{url[-60:]}")
@@ -1461,12 +1489,16 @@ def _is_deleted_post(post: dict) -> bool:
 #: 分片记录的下载失败原因里，「源站侧瞬时故障」的标记。
 #: 与下载器 `core/scraper.py::_transient_image_error` 同一套语义（先摘掉 URL 再匹配 ——
 #: 图片地址的哈希里可能恰好含 403/404 这类数字）。
+#: 5xx 单列在 _5XX_TOKENS：那是源站明确回了的；其余是没拿到回应的失败（超时 / 断开 / 限流）。
+_5XX_TOKENS = (
+    "500", "502", "503", "504",
+    "520", "521", "522", "523", "524", "525", "526", "527", "530",
+)
 _TRANSIENT_TOKENS = (
     "timeout", "timed out", "connection", "reset", "aborted",
     "abandoned", "hard cap", "滴流", "仍未完成",
     "源站限流", "ratelimited", "rate_limited", "429",
-    "500", "502", "503", "504",
-    "520", "521", "522", "523", "524", "525", "526", "527", "530",
+) + _5XX_TOKENS + (
     "temporar", "10054", "10060", "远程",
 )
 
@@ -1480,6 +1512,12 @@ def shard_error_is_transient(error: str) -> bool:
     """
     text = re.sub(r"https?://\S+", "<url>", str(error or "")).lower()
     return any(tok in text for tok in _TRANSIENT_TOKENS)
+
+
+def shard_error_is_server_error(error: str) -> bool:
+    """分片记录的失败原因是不是「源站明确回了 5xx」（不含超时 / 断开这类没拿到回应的失败）。"""
+    text = re.sub(r"https?://\S+", "<url>", str(error or "")).lower()
+    return any(tok in text for tok in _5XX_TOKENS)
 
 
 def reconcile_images(
@@ -1499,11 +1537,12 @@ def reconcile_images(
         · **源站瞬时故障**（分片记录的是 5xx/52x/超时/限流，或求证时源站取不到）
           → 不是我方缺陷。`final_slot=False` 时交下一档补（下一档本来就会全量重新
           下载没下到的图，run 48873184845 遗留的 3 张在下一轮全部补上，已实证）；
-          `final_slot=True`（最后一档，没有下一档）→ **判失败**
+          `final_slot=True` → **判失败**
         · **我方原因**（分片没记录源站故障，图却在源站）或无法确认 → **判失败**
 
-    `final_slot`：本档是不是当天的最后一档。最后一档没有「下一档」，源站波动遗留的图
-    必须由分片收尾补下救回，救不回就如实判不通过。
+    `final_slot`：本档是不是「没有可交的下一档」。⚠ 2026-12-13 用户裁决：所有留到下一档的图
+      19:50 必须全部补齐，19:50 自己不许有任何失败；20:35 是末档 —— 所以最后两档都按 True 传
+      （见 runner.do_merge_summary）。这两档遗留的图必须由分片收尾补下救回，救不回就如实判不通过。
     """
     say = log or (lambda message: None)
     union_meta = scan.get("unionMeta") or {}
@@ -1803,14 +1842,15 @@ def reconcile_images(
     if bad_urls and probe_bad_images:
         uniq = list(dict.fromkeys(bad_urls))
         say(f"[防线2] 有 {len(uniq)} 张图下载状态异常，逐张向源站求证…")
-        probe = probe_image_urls(uniq, log=log)
+        probe = probe_image_urls(uniq, log=log, shard_errors=shard_errors)
         # ⚠ 2026-12-12（用户裁决）：没下到的图按「原因是谁的」分三类，不能一刀切。
         #   实测 aocai 图床的过载保护会偶发返回 503（run 48873184845：19 张，三片同时中；
         #   12-11 18:00 档：5 张），这是源站的正常波动。用户原话：「如果只是偶尔一两张
         #   正常波动就不用管，交给下一档，但是要确保最后的数据的完整性」。
         #   · 分片记录的是**源站瞬时故障** → 交下一档（下一档本来就会全量重新下载没下到
         #     的图，不需要台账；run 48873184845 遗留的 3 张在下一轮全部补上，已实证）。
-        #     最后一档没有下一档 → 判失败。
+        #     ⚠ 2026-12-13 用户裁决：交下一档是没办法时的兜底，不许随便用 —— 最后两档
+        #     （19:50、20:35）按 final_slot 传，没有下一档 → 判失败。
         #   · 分片**没有**记录源站故障（我方没下 / 状态异常）而图在源站 → 我方缺陷，判失败。
         #   · 求证时源站取不到且分片也没记录源站故障 → 无法确认，判失败（不放过）。
         # 限流数 = 收集阶段按 URL 去重后的集合大小（如实上报用）。
@@ -1828,7 +1868,7 @@ def reconcile_images(
             elif kind == "recoverable" and not shard_error_is_transient(_err):
                 retryable_total += 1          # 图在源站、分片却没记源站故障 → 我方缺陷
             elif shard_error_is_transient(_err):
-                _info["kind"] = "transient"   # 源站瞬时故障 → 交下一档 / 最后一档判失败
+                _info["kind"] = "transient"   # 源站瞬时故障 → 交下一档 / 没有下一档的档位判失败
                 _info["shardError"] = _err[:80]
                 transient_total += 1
             elif kind == "unavailable":
@@ -1887,7 +1927,7 @@ def reconcile_images(
         "problems": problems[:30],
         # 判失败：文件缺失 / 声明数不符 / 我方原因没下到的图（retryable）/ 无法确认
         # （unavailable、unknown）。源站确认已无此图（absent、corrupt）不算失败；
-        # 源站瞬时故障（transient）非最后一档交下一档、最后一档判失败。
+        # 源站瞬时故障（transient）：有下一档的交下一档，没有下一档的档位（final_slot）判失败。
         # 源站侧持续不交付（source_dark：图只在源站 OSS 私有区、匿名 403、签名交付 503）
         # 不进任何失败项：我方无凭据也无法取得，且下一档同样取不到（不是波动）。
         # 它必须出现在日志/汇总里（sourceDarkImages），不许静默吞掉。

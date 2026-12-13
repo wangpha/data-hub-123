@@ -754,7 +754,8 @@ def do_plan(args) -> int:
         # 阶段1 接线（2026-11-18）：期号判定改用「第 1 页唯一性 + 台账锁定」，
         # 替代原来的 detect_period。台账 = state/current_period_<源>.json（随数据仓提交）。
         ledger_path = _resolve_state_dir(args, work) / f"current_period_{source}.json"
-        # 档位锁定（PERIOD_LOCK_POLICY）：封盘档（21:55）采档位所属日历日的那一期，不换期
+        # 档位锁定（_period.lock_policy）：当天最后一档、21:30 之后、档位属于更早一天的运行，
+        #   采档位所属日历日的那一期，不换期（其余时刻照常按源站当前期号走）
         slot = str(getattr(args, "slot", "") or "")
         policy = _period.lock_policy(slot)
         lock_ledger = (policy == "keep_ledger")
@@ -5453,11 +5454,14 @@ def do_merge_summary(args) -> int:
 
     log("[防线2] ===== 图片独立对账（R12 绝不漏图）=====")
     try:
-        # 2026-12-12（用户裁决）：源站偶发波动没下到的图交下一档补，但最后一档没有下一档。
-        #   档位来自 plan（闸门给的 slot）；最后一档 = HUB_SLOTS 的最后一个。
+        # 档位来自 plan（闸门给的 slot）；档位表 = HUB_SLOTS。
+        # ⚠ 2026-12-13（用户裁决）：交下一档是没办法时的兜底，不许随便用 ——
+        #   所有留到下一档的图 19:50 必须全部补齐、19:50 自己不许有任何失败；20:35 是末档。
+        #   所以最后两档都没有「可交的下一档」，源站波动遗留的图一律判不通过。
         _slot_now = str(plan.get("slot") or "")[:5]
         _slots_all = (os.environ.get("HUB_SLOTS") or "").split()
-        _is_final_slot = bool(_slot_now) and bool(_slots_all) and _slot_now == _slots_all[-1]
+        _idx = _slots_all.index(_slot_now) if _slot_now in _slots_all else -1
+        _is_final_slot = _idx >= len(_slots_all) - 2
         _image_check = _reconcile.reconcile_images(
             merged, _scan or {},
             require_files=None,      # merge 手上没有图片文件，只做声明口径核对
@@ -5494,14 +5498,15 @@ def do_merge_summary(args) -> int:
 
         _tr = int(_image_check.get("transientImages") or 0)
         if _tr:
-            # 如实上报：交出去的是哪些图、什么原因（下一档本来就会全量重新下载没下到的图）
+            # 如实上报：没下到的是哪些图、什么原因，以及这一轮怎么处置
             _tr_urls = {str(x.get("url") or "") for x in (_image_check.get("transient") or [])}
             _tr_posts = _posts_holding(_tr_urls)
             _tr_why = sorted({str(x.get("shardError") or "")[:40] for x in (_image_check.get("transient") or [])})
             log(
                 f"[防线2] 📌 {_tr} 张图因**源站瞬时故障**没下到（{_tr_why}），涉及帖 {_tr_posts[:10]} → "
-                + ("本档是当天最后一档，没有下一档可交 → 判不通过" if _is_final_slot
-                   else "交下一档补（下一档会重新下载；不写台账、merge 不接手）")
+                + ("本档没有可交的下一档（19:50 是补齐全部遗留的硬期限、20:35 是末档）→ 判不通过"
+                   if _is_final_slot
+                   else "交下一档补（兜底；下一档会重新下载；不写台账、merge 不接手）")
             )
         # ⚠ 2026-12-13（真机 run 49119871540）：这类图不进任何失败项，汇总行里若不带它的数字，
         #   103 张缺图就只剩逐张的 [求证图片] 日志，汇总看上去全绿 —— 静默放过。
@@ -6645,7 +6650,8 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--slot", default="",
-        help="档位（12:00/15:00/18:00/19:50/20:35/21:55），用于 PERIOD_LOCK_POLICY（21:55 封盘档锁台账期号）；空=不锁",
+        help="档位（12:00/15:00/18:00/19:50/20:35）。当天最后一档、21:30 之后、档位属于更早一天的运行，"
+             "据此锁定到档位所属日历日的那一期；空=不锁",
     )
     parser.add_argument(
         "--period", type=int, default=0,

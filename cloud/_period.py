@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -290,36 +291,52 @@ def check_posts_period(posts: list[dict], target: int) -> dict:
 # 阶段 1（v5 任务书）：安全期号判定 =「第 1 页唯一性 + 台账锁定」
 # ---------------------------------------------------------------------------
 
-#: 各档位的换期策略。
-#:   allow_switch  按源站当前期号走（12:00 / 15:00 / 18:00 / 19:50 / 20:35）
-#:   keep_ledger   锁定台账期号，不换期（21:55 封盘档）
-#: 2026-12-13 加封盘档：末档 20:35 扫完列表后到 21:35 封盘之间源站还在收帖（346 期实测
-#:   dahkg 39 / aocai 78 / tuku 87 帖），之后没有档位再采 → 永久缺。封盘后 21:55 再跑一次，
-#:   此时源站第 1 页已是新一期，所以必须锁台账期号，采的是当天那一期。见 tests/test_closing_slot.py。
-PERIOD_LOCK_POLICY: dict[str, str] = {
-    "12:00": "allow_switch",
-    "15:00": "allow_switch",
-    "18:00": "allow_switch",
-    "19:50": "allow_switch",
-    "20:35": "allow_switch",
-    "21:55": "keep_ledger",
-}
+#: 源站换期的时刻（北京时间）：六合彩 21:30 开奖，之后各源陆续切到下一期
+#: （实测 21:55 第 1 页已是新一期）。从这一刻起，带档位的运行一律锁定到档位所属日历日的那一期。
+SWITCH_GUARD_MIN = 21 * 60 + 30
 
 
-def lock_policy(slot: str) -> str:
-    """档位的换期策略。档位名带「(补跑)」后缀时按档位名本身查。
+def _slot_minute(name: str) -> int | None:
+    """档位名换成当日第几分钟；不是 HH:MM 形态返回 None。"""
+    try:
+        _h, _m = (int(x) for x in str(name or "").split(":")[:2])
+    except ValueError:
+        return None
+    return _h * 60 + _m
 
-    ⚠ 2026-12-13：gate 的自愈补跑传进来的是「21:55(补跑)」。按原样查不到就落到
-    默认的 allow_switch —— 封盘档被补跑时反而会换到新一期，当天的尾巴就补不上了。
+
+def lock_policy(slot: str, now: datetime | None = None) -> str:
+    """档位的换期策略：allow_switch 按源站当前期号走；keep_ledger 锁定到档位所属日历日的那一期。
+
+    期号 = 年内第几天，源站每晚换到下一期。带档位的运行只有在「档位属于今天、且源站还在
+    今天这一期上」时才按源站走 —— 当天首档的换期靠它完成。下面三种时刻源站已经不在（或随时
+    可能不在）档位所属日的那一期上，必须锁定，否则会采到别的期、还把台账写成错的：
+      · 当天最后一档（HUB_SLOTS 的最后一个，任何时刻、含补跑）：之后没有档位，补跑可能落在换期之后；
+      · 21:30 之后：末档的补跑、夜里的兜底补跑、源站恢复后的补采；
+      · 档位属于更早的一天：第二天上午补昨天的末档。
+    档位名带「(补跑)」后缀时按档位名本身判。不带档位 / 非档位名（manual、verify）→ allow_switch。
+
+    ⚠ 2026-12-13：用户明确 20:35 是当天最后一档、再往后的数据不需要 → 撤掉 21:55 封盘档。
+      封盘档专用的「按档位查表锁定」换成上面这条按时刻判的规则：末档的补跑、夜里的兜底补跑
+      在换期之后才起跑，按源站走会采到下一期（当天最终包没补上，还把末档记成已完成）。
     """
-    return PERIOD_LOCK_POLICY.get(str(slot or "").split("(")[0].strip(), "allow_switch")
+    name = str(slot or "").split("(")[0].strip()
+    if _slot_minute(name) is None:
+        return "allow_switch"
+    _now = (now or beijing_now()).astimezone(_BJ)
+    _last = ((os.environ.get("HUB_SLOTS") or "").split() or [""])[-1]
+    if (name == _last
+            or _now.hour * 60 + _now.minute >= SWITCH_GUARD_MIN
+            or slot_day(slot, _now).date() != _now.date()):
+        return "keep_ledger"
+    return "allow_switch"
 
 
 def slot_day(slot: str, now: datetime | None = None) -> datetime:
     """档位所属的北京日历日。
 
-    到点之后（含补跑）是今天；**到点之前**触发的只能是手动跑（白天验证 slot=21:55），
-    它补的是昨天那一档 → 昨天。期号按日历编号，封盘档采哪一期由这个日期决定。
+    到点之后（含补跑）是今天；**到点之前**触发的只能是手动跑，
+    它补的是昨天那一档 → 昨天。期号按日历编号，锁定档位的运行采哪一期由这个日期决定。
     """
     _now = (now or beijing_now()).astimezone(_BJ)
     _name = str(slot or "").split("(")[0].strip()
@@ -492,10 +509,10 @@ def detect_period_safe(
     rows = first_page_rows if first_page_rows is not None else _fetch_first_page(source)
     periods = {int(r["periods"]) for r in (rows or []) if int(r.get("periods") or 0) > 0}
 
-    # 台账锁定（封盘档）：不换期，采的是档位所属日历日的那一期 —— 避免当晚数据被拆成两期
+    # 台账锁定（lock_policy 判 keep_ledger 的运行）：不换期，采的是档位所属日历日的那一期 —— 避免当晚数据被拆成两期
     # ⚠ 2026-12-13：期号 = 年内第几天，这一期由日历唯一确定。原来直接返回台账期号：
-    #   台账被 21:35 之后的补跑推到新一期（或白天五档全没发布、停在昨天那一期）时，
-    #   封盘档会采错的一期，还把 21:55 记成已完成。现在以日历为准：
+    #   台账被 21:30 之后的补跑推到新一期（或白天五档全没发布、停在昨天那一期）时，
+    #   锁定的运行会采错的一期，还把档位记成已完成。现在以日历为准：
     #   不一致时明说并纠正，计划阶段随后把纠正后的期号写回台账。
     if lock_ledger and ledger_period:
         _want = calendar_period(slot_day(slot, _now), ledger_period)

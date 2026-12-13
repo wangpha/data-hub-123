@@ -144,6 +144,61 @@ def test_probe_5xx_with_existing_oss_object_is_source_dark(monkeypatch):
     assert r[V27]["httpStatus"] == 503
 
 
+def _patch_timeout(monkeypatch):
+    import requests as _rq
+
+    def boom(url, **kw):
+        raise _rq.exceptions.ConnectTimeout(
+            f"HTTPSConnectionPool(host='api.mnvtp.com', port=443): Max retries exceeded with url: {url}"
+        )
+
+    monkeypatch.setattr(rec, "safe_probe_url", lambda u: (True, ""))
+    monkeypatch.setattr("requests.get", boom)
+
+
+def _oss_head(monkeypatch, exists: bool = True):
+    monkeypatch.setattr("requests.head", lambda url, **kw: _Resp(403 if (HASH in url) == exists else 404))
+
+
+def test_probe_timeout_with_shard_5xx_and_existing_oss_object_is_source_dark(monkeypatch):
+    """⚠ 2026-12-13 真机 run 49126307011：同一批源站不交付的图，图床这次没回 503 而是连接超时（×3），
+    被记 unknown → 归成「源站瞬时波动」→ 末档零容忍把整档判死（2 张）。
+    判「持续不交付」的证据是「对象只在 OSS 私有区」，不依赖图床这次回不回 503：
+    分片当时记下了 5xx 就照样查 OSS，对象存在 → source_dark。"""
+    _patch_timeout(monkeypatch)
+    _oss_head(monkeypatch)
+    r = rec.probe_image_urls([V27], attempts=3, shard_errors={V27: "503 Server Error:  for url: " + V27})
+    assert r[V27]["kind"] == "source_dark", r
+    assert "ConnectTimeout" in r[V27]["error"] and r[V27]["attempts"] == 3, "证据要留着：求证时图床没回应"
+
+
+@pytest.mark.parametrize("err", ["ReadTimeout: read timed out", "ConnectionResetError: 10054", ""])
+def test_probe_timeout_without_a_shard_5xx_stays_unknown(monkeypatch, err):
+    """分片没记下图床回 5xx（超时 / 断开 / 没记录）→ 证据不够，照旧记 unknown（防线2 判不通过）。"""
+    _patch_timeout(monkeypatch)
+    _oss_head(monkeypatch)
+    r = rec.probe_image_urls([V27], attempts=1, shard_errors={V27: err})
+    assert r[V27]["kind"] == "unknown", (err, r)
+
+
+def test_probe_timeout_with_shard_5xx_but_missing_oss_object_stays_unknown(monkeypatch):
+    _patch_timeout(monkeypatch)
+    _oss_head(monkeypatch, exists=False)
+    r = rec.probe_image_urls([V27], attempts=1, shard_errors={V27: "503 Server Error"})
+    assert r[V27]["kind"] == "unknown", r
+
+
+def test_shard_server_error_means_a_real_5xx_reply_not_a_dropped_connection():
+    """只有「源站明确回了 5xx」才算；超时 / 断开这类没拿到回应的不算。地址哈希里的 503 也不算。"""
+    is5xx = rec.shard_error_is_server_error
+    assert is5xx("503 Server Error:  for url: https://x/a.jpg")
+    assert is5xx("HTTPSConnectionPool(host='x', port=443): 524 <html>_origin timeout</html>")
+    assert not is5xx("ReadTimeout: for url: https://api.mnvtp.com/IMService/forumimg/v27-503aaaa503bbbb503cccc503dddd503eeee.jpg")
+    for err in ("ReadTimeout: read timed out", "ConnectionResetError: 10054 远程主机强迫关闭", "429 Too Many Requests", ""):
+        assert not is5xx(err), err
+    assert rec.shard_error_is_transient("429 Too Many Requests"), "瞬时故障的口径不变（限流仍算瞬时）"
+
+
 def test_probe_5xx_with_missing_oss_object_is_absent(monkeypatch):
     monkeypatch.setattr("requests.head", lambda url, **kw: _Resp(404))
     _patch_probe(monkeypatch, head_code=404)

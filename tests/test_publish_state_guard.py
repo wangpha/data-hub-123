@@ -73,11 +73,12 @@ def _run_guard(tmp_path: Path, slot: str, slot_date: str = "") -> tuple[str, str
 
 @pytest.mark.parametrize("slot,keep", [
     ("12:00", "1"),
-    ("20:35", "1"),
-    ("21:55", "1"),          # 封盘档是真实档位
+    ("20:35", "1"),          # 末档（当天最后一档）
+    ("19:50", "1"),
     ("12:00(补跑)", "1"),     # gate 自愈补跑带后缀
-    ("21:55(补跑)", "1"),
-    (" 21:55 ", "1"),        # 手填带空格：归一化口径与 publish_store / lock_policy 一致
+    ("20:35(补跑)", "1"),
+    (" 20:35 ", "1"),        # 手填带空格：归一化口径与 publish_store / lock_policy 一致
+    ("21:55", "0"),          # 已撤掉的封盘档：不再回写
     ("verify", "0"),         # 手动验证
     ("manual", "0"),
     ("busy", "0"),
@@ -93,15 +94,15 @@ def test_guard_decision(tmp_path, slot, keep):
 
 
 def test_slot_that_belongs_to_another_day_never_writes_state(tmp_path):
-    """到点前手动跑 slot=21:55 补的是昨天那一档：测到的不是今晚封盘档的数据，不回写。"""
+    """到点前手动跑 slot=20:35 补的是昨天那一档：测到的不是今晚末档的数据，不回写。"""
     other = _yesterday_as_the_script_sees_it()
     assert other != _today_as_the_script_sees_it()
-    got, line = _run_guard(tmp_path, "21:55", slot_date=other)
+    got, line = _run_guard(tmp_path, "20:35", slot_date=other)
     assert got == "0" and other in line, line
 
 
 def test_slot_dated_today_writes_state(tmp_path):
-    got, line = _run_guard(tmp_path, "21:55", slot_date=_today_as_the_script_sees_it())
+    got, line = _run_guard(tmp_path, "20:35", slot_date=_today_as_the_script_sees_it())
     assert got == "1", line
 
 

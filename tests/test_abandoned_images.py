@@ -105,7 +105,7 @@ def _img(url, err=None):
 def _patch_probe(monkeypatch, kind="recoverable"):
     monkeypatch.setattr(
         rec, "probe_image_urls",
-        lambda urls, log=None, attempts=2, timeout=10, workers=24:
+        lambda urls, log=None, attempts=2, timeout=10, workers=24, **kw:
             {u: {"kind": kind, "status": 200} for u in urls},
     )
 

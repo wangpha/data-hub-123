@@ -86,7 +86,7 @@ def update_dark_ledger(
 
     为什么（2026-12-13 实证）：aocai 旧图床 api.mnvtp.com 的签名交付从凌晨起 503，
     图只在源站 OSS 私有区（对象存在、匿名 403）。merge 把这类图单列 source_dark、不阻塞发布 ——
-    但封盘档之后当天没有下一档，明天各档只采新的一期：不登记的话这一期的这些图永远不会有人补。
+    但末档之后当天没有下一档，明天各档只采新的一期：不登记的话这一期的这些图永远不会有人补。
     源站恢复后按这里的登记补采重发；重发的那一轮若不再有这类图，对应条目自动销账。
 
     只认本轮合并审计里的数字（checks.imagesReconcile.sourceDarkImages）：
@@ -294,7 +294,7 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "",
     if _slots_env:
         _SLOT_WHITELIST = tuple(s for s in _slots_env.split() if s)
     else:
-        _SLOT_WHITELIST = ("12:00", "15:00", "18:00", "19:50", "20:35", "21:55")
+        _SLOT_WHITELIST = ("12:00", "15:00", "18:00", "19:50", "20:35")
     # ② 治理存量：清掉历史混入的非五档条目
     _before_clean = len(_slot_list)
     _slot_list = [s for s in _slot_list if str(s) in _SLOT_WHITELIST]
