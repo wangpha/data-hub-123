@@ -486,7 +486,8 @@ jobs:
             #   父 run 到这一步业务 job 全部 completed（Job14 的 needs 就是它们），没完成的只剩
             #   Watchdog（要等整轮收尾才退）和 Job14 自己。而新 run 的 gate 在窗口内会判
             #   「本档已有 run 在跑」、窗口外会判「非档位窗口 + 有 run 在跑」，两种都是跳过。
-            #   修法同上：未完成 job 只数业务 job，不数收尾类（_TAIL_JOBS）。
+            #   修法同上，但只对补跑轮放宽：带「(补跑)」的触发不把「只剩收尾类 job
+            #   （Watchdog / Job14）没退」的 run 算在跑（_TAIL_JOBS）。其它触发的判据不变。
             RUNNING=0
             # ⚠ 2026-12-07：加 `-L` 跟随重定向。仓库改名后旧名端点返回 301/307，
             #   不带 -L 会拿到重定向体（JSON 里没有 workflow_runs）→ 误判「无并发」。
@@ -500,8 +501,13 @@ jobs:
             #   ⚠ 更正：该重复轮自己的 150 张图 `<empty>` 是**容量截断**（32 帖）造成，
             #     与并发无关，已由容量估算修复解决；这里要解决的是「抢并发位拖慢主 run」。
             #   这里记录每个在跑 run 的启动时刻，供下面判断它是不是「本档已经跑着的那个」。
-            # 收尾类 job 的名字前缀（不采集、不发布）：只剩它们没完成的 run 不算在跑。
-            _TAIL_JOBS="Watchdog Job14"
+            # 收尾类 job 的名字前缀（不采集、不发布）。只对带「(补跑)」的触发生效：补跑轮是 Job14
+            #   在自己父 run 的最后一步 dispatch 出来的，那时父 run 的业务全部结束、只剩收尾类 job 没退。
+            #   其它触发仍按「有任何 job 没完成就算在跑」判（准点轮收尾的那几十秒里照旧去重）。
+            _TAIL_JOBS=""
+            case "$MANUAL_SLOT" in
+              *"(补跑)"*) _TAIL_JOBS="Watchdog Job14" ;;
+            esac
             _RUN_STARTS=""
             _RUN_STARTS_CN=""
             for _row in $(curl -sS -L --max-time 30 \
@@ -512,9 +518,9 @@ jobs:
                 | python3 -c "import sys,json;d=json.load(sys.stdin);print(chr(10).join(str(r.get('id'))+'|'+str(r.get('created_at')) for r in (d.get('workflow_runs') or []) if str(r.get('id'))!='$SELF_RUN'))" 2>/dev/null || true); do
               _rid=${_row%%|*}
               _created=${_row#*|}
-              # 这个 run 里有没有未完成的**业务** job？
-              #   收尾类 job 不算（_TAIL_JOBS）：Watchdog 等整轮结束才退，Job14 只做补触发。
-              #   只剩它们没完成 = 这一轮的业务已经结束，不是并发。
+              # 这个 run 里有没有未完成的 job？
+              #   带「(补跑)」的触发不数收尾类 job（_TAIL_JOBS，上面赋值）：
+              #   Watchdog 等整轮结束才退，Job14 只做补触发；只剩它们没完成 = 业务已经结束，不是并发。
               #   （JobC 已于 2026-11-26 移除。）
               #   test_slot_bookkeeping.py 核对这两个前缀与下面的作业名一致。
               _ACT=$(curl -sS -L --max-time 30 \
@@ -523,7 +529,7 @@ jobs:
                   "https://api.github.com/repos/$REPO_SLUG/actions/runs/$_rid/jobs?per_page=100" \
                   2>/dev/null \
                 | TAIL_JOBS="$_TAIL_JOBS" python3 -c "import sys,json,os;d=json.load(sys.stdin);js=d.get('jobs') or [];tail=os.environ['TAIL_JOBS'].split();print(sum(1 for j in js if j.get('status')!='completed' and (j.get('name') or '').split(' ')[0] not in tail))" 2>/dev/null || echo "0")
-              echo "  run $_rid: 未完成业务 job 数 = ${_ACT:-0}（启动 $_created）"
+              echo "  run $_rid: 未完成 job 数（计入并发）= ${_ACT:-0}（启动 $_created）"
               if [ "${_ACT:-0}" -gt 0 ] 2>/dev/null; then
                 RUNNING=$((RUNNING + 1))
                 _re=$(date -d "$_created" +%s 2>/dev/null || echo 0)

@@ -13,8 +13,9 @@ python3）真跑 —— 时间由桩给定，所以断言不依赖跑测试的�
    会把台账推到新一期。
 4. 一轮里有作业失败 → 同一档位以「(补跑)」再触发一次，带原轮输入；补跑自身不连锁；
    只补属于本轮启动日的档位（按启动日比，跨零点失败的封盘档仍补）；非末档过了截止不补。
-5. 「在跑」只数未完成的业务 job：父 run 走到补触发时只剩 Watchdog / Job14 没退，不算并发；
-   带「(补跑)」的触发在窗口内也保留原名（防连锁标记不能被闸门改掉）。
+5. 带「(补跑)」的触发（Job14 补触发出来的那一轮）不把「只剩 Watchdog / Job14 没退」的 run 算在跑
+   （父 run 走到补触发时业务早已结束）；其它触发的判据不变。带「(补跑)」的触发在窗口内也保留原名
+   （防连锁标记不能被闸门改掉）。
 """
 from __future__ import annotations
 
@@ -254,7 +255,7 @@ def test_gate_emits_a_date_on_every_run_path():
     assert script.count('echo "slot_date=') == 3, "三条放行路径（命中窗口 / 手动 / 自愈补跑）都必须给出版位日"
 
 
-# ------------------------------------------- 5. 「在跑」只数业务 job；补跑标记过闸门不变
+# ------------------------- 5. 补跑轮不被「只剩收尾类 job」的父 run 拦下；补跑标记过闸门不变
 # 准点轮失败后走到 Job14 时，业务 job 全部 completed，没完成的只剩这两个收尾类 job。
 # （接口里失败的 job 是 status=completed + conclusion=failure，闸门只看 status。）
 _FINISHED_PARENT = [
@@ -271,7 +272,7 @@ def test_retry_run_is_not_blocked_by_its_finished_parent(tmp_path, minute):
     （父 run 只剩 Watchdog 没退，被数成「在跑」），全部 job skipped。"""
     parent = ("99", "2026-12-13T13:55:05Z", _FINISHED_PARENT)
     got, log = _run_gate(tmp_path, "21:55(补跑)", "workflow_dispatch", _at(22, minute), running=[parent])
-    assert "未完成业务 job 数 = 0" in log
+    assert "未完成 job 数（计入并发）= 0" in log
     assert got == {"should_run": "1", "slot": "21:55(补跑)", "slot_date": "2026-12-13"}, log
 
 
@@ -284,7 +285,7 @@ def test_retry_run_is_not_blocked_by_its_finished_parent(tmp_path, minute):
 def test_run_still_on_a_collection_job_is_still_busy(tmp_path, unfinished):
     other = ("98", "2026-12-13T13:55:05Z", unfinished + _FINISHED_PARENT)
     got, log = _run_gate(tmp_path, "21:55(补跑)", "workflow_dispatch", _at(22, 5), running=[other])
-    assert "未完成业务 job 数 = 1" in log
+    assert "未完成 job 数（计入并发）= 1" in log
     assert got == {"should_run": "0", "slot": "same-slot-running"}, log
 
 
@@ -292,6 +293,16 @@ def test_run_that_started_later_blocks_an_out_of_window_retry(tmp_path):
     other = ("98", "2026-12-13T14:30:00Z", [("分片 tuku#0", "in_progress")])
     got, log = _run_gate(tmp_path, "21:55(补跑)", "workflow_dispatch", _at(22, 40), running=[other])
     assert got == {"should_run": "0", "slot": "busy"}, log
+
+
+def test_other_triggers_still_treat_a_run_in_its_tail_as_busy(tmp_path):
+    """放宽只给补跑轮：定时 / 闹钟触发的判据不变。准点轮收尾的那几十秒（发布已结束、Watchdog 没退）
+    里来的触发照旧被去重，不会重复跑一整轮。"""
+    tailing = ("97", "2026-12-13T04:00:05Z",
+               [("合并 aocai", "completed"), ("Watchdog 整轮 100 分钟上限", "in_progress")])
+    got, log = _run_gate(tmp_path, "", "schedule", _at(12, 5), running=[tailing])
+    assert "未完成 job 数（计入并发）= 1" in log
+    assert got == {"should_run": "0", "slot": "same-slot-running"}, log
 
 
 def test_tail_job_prefixes_in_the_gate_match_real_job_names():
