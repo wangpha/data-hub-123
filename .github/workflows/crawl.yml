@@ -909,7 +909,11 @@ jobs:
   # ---------------- Job 1：逐源 plan（期号探测，三源口径不同）----------------
   prepare:
     name: "计划 ${{ matrix.source }}"
-    needs: [plan, cleanup]
+    # ⚠ 2026-12-14：计划不再等 cleanup。cleanup 只轮转数据仓 data/ 下的旧期（每档都要把整个数据仓
+    #   检出来，实测 75~86 秒，几乎从不删东西），计划只读 state/，两者没有数据依赖。
+    #   原来 needs: [plan, cleanup] → 三源计划白等它做完才开始，每档关键路径多出这一段。
+    #   cleanup 仍然排在 publish 之前（publish 的 needs 里有它），轮转与发布的先后不变。
+    needs: [plan]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -1015,7 +1019,10 @@ jobs:
   # ---------------- 分片 dahkg：#=0..12 （并行预热缓存）----------------
   shard_dahkg:
     name: "分片 dahkg#${{ matrix.shard }}"
-    needs: [plan, prepare]
+    # ⚠ 2026-12-14：cleanup 从计划的 needs 挪到这里。计划与 cleanup 并行（计划只读 state/，cleanup 只动 data/）；
+    #   分片仍然等 cleanup 成功才开始 —— cleanup 失败时分片照旧立刻跳过、由 Job14 马上补触发，
+    #   不会白跑完分片和合并才发现问题。cleanup 实测 75~86 秒，短于最慢的计划（103 秒），不占关键路径。
+    needs: [plan, prepare, cleanup]
     if: contains(needs.plan.outputs.sources, 'dahkg') && github.event.inputs.no_shard != 'true'
     runs-on: ubuntu-24.04
     # 硬超时保护：实测 runner CPU 异构（AMD EPYC 0.37s/图 vs Intel 6975P 1.95s/图，
@@ -1456,7 +1463,10 @@ jobs:
   # ---------------- 分片 aocai：#=0..4 （并行预热缓存）----------------
   shard_aocai:
     name: "分片 aocai#${{ matrix.shard }}"
-    needs: [plan, prepare]
+    # ⚠ 2026-12-14：cleanup 从计划的 needs 挪到这里。计划与 cleanup 并行（计划只读 state/，cleanup 只动 data/）；
+    #   分片仍然等 cleanup 成功才开始 —— cleanup 失败时分片照旧立刻跳过、由 Job14 马上补触发，
+    #   不会白跑完分片和合并才发现问题。cleanup 实测 75~86 秒，短于最慢的计划（103 秒），不占关键路径。
+    needs: [plan, prepare, cleanup]
     if: contains(needs.plan.outputs.sources, 'aocai') && github.event.inputs.no_shard != 'true'
     runs-on: ubuntu-24.04
     # 硬超时保护：实测 runner CPU 异构（AMD EPYC 0.37s/图 vs Intel 6975P 1.95s/图，
@@ -1778,7 +1788,10 @@ jobs:
   # ---------------- 分片 tuku：#=0..1 （并行预热缓存）----------------
   shard_tuku:
     name: "分片 tuku#${{ matrix.shard }}"
-    needs: [plan, prepare]
+    # ⚠ 2026-12-14：cleanup 从计划的 needs 挪到这里。计划与 cleanup 并行（计划只读 state/，cleanup 只动 data/）；
+    #   分片仍然等 cleanup 成功才开始 —— cleanup 失败时分片照旧立刻跳过、由 Job14 马上补触发，
+    #   不会白跑完分片和合并才发现问题。cleanup 实测 75~86 秒，短于最慢的计划（103 秒），不占关键路径。
+    needs: [plan, prepare, cleanup]
     if: contains(needs.plan.outputs.sources, 'tuku') && github.event.inputs.no_shard != 'true'
     runs-on: ubuntu-24.04
     # 硬超时保护：实测 runner CPU 异构（AMD EPYC 0.37s/图 vs Intel 6975P 1.95s/图，
@@ -3050,7 +3063,9 @@ jobs:
     #   FATAL: 没有把任何一期的产物写进数据仓 → 整轮 failure。
     #   修法：needs 加入 gate；条件不用 always() 包裹 should_run；
     #        并显式拒绝上游 skipped（gate 跳过时 merge 全 skipped）。
-    needs: [gate, merge_dahkg, merge_aocai, merge_tuku]
+    # ⚠ 2026-12-14：cleanup 不再挡在计划前面（与计划并行），改在这里等它 ——
+    #   轮转必须先于本次发布提交；cleanup 失败时本次也不发布。
+    needs: [gate, cleanup, merge_dahkg, merge_aocai, merge_tuku]
     if: needs.gate.outputs.should_run == '1' && !cancelled() && github.event.inputs.dry_publish != 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
