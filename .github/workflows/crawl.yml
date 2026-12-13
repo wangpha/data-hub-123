@@ -3080,6 +3080,13 @@ jobs:
           repository: wangpha/data-hub-123-store
           token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
+          # ⚠ 2026-12-14：只检出 state/、logs/ 和根目录文件（约 4 秒）。data/ 下 80 多个历史期的包
+          #   （近 2 GB，整个检出实测 61~72 秒）发布时用不到磁盘文件：期包清单改从 git 树列，
+          #   历史期沿用上一版 manifest（包在数据仓里的字节数与登记一致才沿用，否则取出来实测）。
+          #   本轮新打的包照常写进 data/，提交前先 `git add --sparse`（见「提交并推送」一步）。
+          sparse-checkout: |
+            state
+            logs
       # ⚠ 2026-11-25 根因修复（state 跨 job 断层）：
       #
       #   `--state work/store/state` 的写入发生在 **prepare / merge 各自的 job 里**，
@@ -3266,8 +3273,19 @@ jobs:
         run: |
           git config user.name  "datahub-bot"
           git config user.email "datahub-bot@users.noreply.github.com"
+          # 本轮新打的期包写在 data/ 下，不在稀疏检出范围里，要先显式加进索引（磁盘上只有本轮新写的这几个包）。
+          # ⚠ 顺序不能反：data/ 下还有没进索引的文件时，`git add -A` 会以退出码 1 结束（本机等价测试实测），
+          #   这一步是遇错即停的，反了发布就失败。
+          compgen -G "data/*/*.tar.gz" > /dev/null && git add --sparse -- data/*/*.tar.gz
           git add -A
           if git diff --cached --quiet; then echo "无变化"; exit 0; fi
+          # 发布只增不删：data/ 下出现任何暂存的删除都说明哪里不对（稀疏检出最怕把没检出的文件当成已删除），
+          # 立即失败，绝不让它提交出去。
+          _gone=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=D -- data)
+          if [ -n "$_gone" ]; then
+            echo "::error::发布不许删除 data/ 下的文件，但本次暂存了删除：$_gone"
+            exit 1
+          fi
           # ⚠ 2026-11-21：commit message 里带上期号，供本地软件反查
           #   （artifact 名只有 run_id，本地要显示「第X期」只能靠这里）
           # ⚠ 2026-11-21：期号提取第四次修正，**根治**。
