@@ -5005,10 +5005,14 @@ def do_merge_summary(args) -> int:
     _pub_lottery = str((shard_metas[0] or {}).get("lotteryName") or "澳门")
     _pub_year = int((shard_metas[0] or {}).get("year") or 0) or _period.plan_period_year(period)
     _prev_ids: set[int] = set()
+    _t_pub = _time.time()
     try:
         _published = _published_posts(_store, source, f"{_pub_lottery}_{_pub_year}_{display}期")
     except Exception as _exc:  # noqa: BLE001 - 读失败要让合并失败，这里只为把原因写进日志
         raise SystemExit(f"[merge-summary] ❌ 读上一版已发布的包失败：{type(_exc).__name__}: {_exc}") from _exc
+    log(f"[merge-summary] 上一版已发布的包："
+        f"{'这一期还没有发布过' if _published is None else f'{len(_published)} 帖'}"
+        f"（读取 {_time.time() - _t_pub:.1f} 秒）")
     if _published:
         _prev_ids = {int(p.get("articleId") or 0) for p in _published if p.get("articleId")}
     _carried, _carried_rescued = _carry_published_posts(merged, _published, source, period, work, ocr_rows, log)
@@ -5531,7 +5535,11 @@ def do_merge_summary(args) -> int:
         _want_ids = set(_scan.get("unionIds") or [])
         _candidates = sorted(_got_ids - _want_ids - _late_ids)
         _miss_candidates = sorted(_want_ids - _got_ids)
-        _probe_ids = sorted(set(_candidates) | set(_miss_candidates))
+        # 上一版已发布、原样保留的帖不逐帖求证：它们本来就不再出现在源站列表里，求证的结果不改变任何判定，
+        # 而 aocai 对已删帖求证要 3 次都等满超时（真机 run 49162959755：16 帖白等 4 分钟）。
+        # 不求证的帖在 reconcile_posts 里记为「待复核」，不计漏帖。
+        _carried_ids = {int(p_.get("articleId") or 0) for p_ in _carried}
+        _probe_ids = sorted((set(_candidates) | set(_miss_candidates)) - _carried_ids)
         _probe = (
             _reconcile.probe_details(source, _probe_ids, log=log,
                                      target_period=period)
@@ -5572,6 +5580,9 @@ def do_merge_summary(args) -> int:
             f" / plan后新发 {_post_check.get('newAfterPlanCount', 0)}"
             f"  ← {'通过' if _post_check['passed'] else '不通过'}"
         )
+        if _carried and _post_check.get("unverifiedCount"):
+            log(f"[防线1] 待复核的 {_post_check['unverifiedCount']} 帖就是上面原样保留的帖"
+                f"（上一版已发布、本轮源站列表不再给出；不逐帖求证，不计漏帖）")
         if _post_check.get("missing"):
             log(f"[防线1] 漏帖样本（前 20）：{_post_check['missing'][:20]}")
         if _post_check.get("scanGap"):

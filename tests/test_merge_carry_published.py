@@ -199,6 +199,8 @@ def test_merge_summary_wires_carry_over_between_count_check_and_ordering():
     i = body.index("_reconcile.reconcile_posts(")
     call = body[i:body.index(")\n", i)]
     assert "plan_ids=_plan_ids or None" in call and "previous_ids=_prev_ids or None" in call
+    # 保留的帖不逐帖向源站求证（真机 49162959755：16 帖白等 4 分钟）
+    assert "_probe_ids = sorted((set(_candidates) | set(_miss_candidates)) - _carried_ids)" in body
     assert "carried_posts=len(_carried)," in body
     assert '_prev_ids = {int(p.get("articleId") or 0) for p in _published if p.get("articleId")}' in body
 
@@ -211,6 +213,16 @@ def test_merge_summary_counts_kept_posts_separately_from_new_posts(capsys):
     out = capsys.readouterr().out
     assert "汇总 14 帖 = plan 预期 10 帖 + 新帖 1 帖（plan 生成后源站新增，已实时收全；"
     assert "+ 上一版已发布、原样保留 3 帖；帖子 ID 唯一 14 个）" in out
+
+
+def test_publish_does_not_write_state_back_for_a_period_override_run():
+    """补采过去的期：它的实测每图成本 / 命中率 / 作者分片台账不代表当前期，不能覆盖下一档计划要读的状态。"""
+    wf = (_REPO / ".github" / "workflows" / "crawl.yml").read_text(encoding="utf-8")
+    i = wf.index("name: 合并各源 state（每个源只取自己那份）")
+    step = wf[i:wf.index("\n      - name:", i)]
+    guard = 'if [ -n "$PERIOD_INPUT" ] && [ "$PERIOD_INPUT" != "0" ]; then'
+    assert guard in step and step.index(guard) < step.index("for S in dahkg aocai tuku; do")
+    assert "PERIOD_INPUT=\"${{ github.event.inputs.period }}\"" in step
 
 
 def test_merge_summary_message_is_unchanged_without_kept_posts(capsys):

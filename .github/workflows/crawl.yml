@@ -3172,6 +3172,14 @@ jobs:
           SRC_STATE="work/store/state"
           IN="work/state-incoming"
           mkdir -p "$SRC_STATE"
+          # 指定期号的运行（补采过去的期）不把状态写回数据仓：合并写回的是「实测每图成本 / 缓存命中率 /
+          # 作者分片台账」这类源级数据，供下一档的计划使用；过去那一期的测量值不代表当前期
+          # （计划阶段对指定期号同样不写现状台账，见 runner.do_plan）。
+          PERIOD_INPUT="${{ github.event.inputs.period }}"
+          if [ -n "$PERIOD_INPUT" ] && [ "$PERIOD_INPUT" != "0" ]; then
+            echo "指定期号（period=$PERIOD_INPUT）的运行：不把状态写回数据仓（保持现有 state）"
+            exit 0
+          fi
           if [ ! -d "$IN" ]; then
             echo "⚠ 没有下载到 state artifact（首轮或 merge 未产出）→ 保持数据仓现有 state"
             exit 0
