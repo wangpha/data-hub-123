@@ -295,9 +295,11 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "",
         periods = sorted(entries, key=_period_no)
         manifest[key] = {"periods": periods, "count": len(periods), "entries": entries}
     if is_git:
-        # 本轮打包的期：记下它在 git 里的对象号（本地算，不走网络），下一轮发布据此核对「还是同一个包」
+        # 本轮打包的期：记下它在 git 里的对象号（本地算，不走网络），下一轮发布据此核对「还是同一个包」。
+        # ⚠ 路径必须转成绝对的：git -C 会先切到数据仓目录，再按相对路径找文件就找不到
+        #   （线上是 --store work/store 相对路径；真机 run 49150281322 就是这样 exit 128 的）。
         for info in published:
-            archive = data / info["key"] / f"{info['period']}{ARCHIVE_SUFFIX}"
+            archive = (data / info["key"] / f"{info['period']}{ARCHIVE_SUFFIX}").resolve()
             blobs[f"data/{info['key']}/{archive.name}"] = _git(store, "hash-object", str(archive)).decode("ascii").strip()
     log(f"[publish] 期包清单：本轮打包 {len(published)} 个；历史期沿用上一版 {n_carried} 个、重新实测 {n_measured} 个")
 

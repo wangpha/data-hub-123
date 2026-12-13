@@ -258,6 +258,38 @@ def test_history_archive_that_changed_behind_publishs_back_is_remeasured(tmp_pat
     assert entry["sha256"] == ps._sha256(sparse / _name("aocai", 344)) != old344["sha256"]
 
 
+def test_relative_store_path_works_like_the_workflow(tmp_path, monkeypatch):
+    """线上是 `python cloud/publish_store.py --incoming work/incoming --store work/store`（相对路径）。
+
+    真机 run 49150281322：算本轮新包的对象号时 `git -C <相对的数据仓目录> hash-object <相对路径>`，
+    git 先切进数据仓目录再按相对路径找文件 → 找不到 → exit 128 → 发布失败。
+    本地测试原来全用绝对路径，测不出来。这里连着两轮都按线上的方式用相对路径调。
+    """
+    monkeypatch.setattr(time, "time", lambda: 1797000000.0)
+    monkeypatch.chdir(tmp_path)
+    bare = _build_store(tmp_path)
+    _clone(bare, tmp_path / "work" / "store", sparse=True, blobless=True)
+    _incoming(tmp_path)
+    store, incoming = Path("work/store"), Path("incoming")
+
+    logs: list[str] = []
+    res = ps.publish(incoming, store, log=logs.append, slot="12:00")
+    man = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+    assert res["manifest"]["aocai"]["count"] == 4
+    assert set(man["gitBlobs"]) == {_name("aocai", n) for n in (344, 345, 346, 347)} | {_name("dahkg", 346)}, \
+        "对象号按仓库里的路径记（data/<源>/<包>），不能带本机目录前缀"
+    _stage(store, sparse=True)
+    _git(store, "commit", "-q", "-m", "round1")
+    # 提交之后，本轮新包在树里的对象号 = 发布时本地算的（相对路径下也算对了）
+    tree = _tree(store, "HEAD")
+    for path, blob in man["gitBlobs"].items():
+        assert tree[path] == blob, path
+
+    logs.clear()
+    ps.publish(incoming, store, log=logs.append, slot="15:00")
+    assert any("历史期沿用上一版 3 个、重新实测 0 个" in line for line in logs), logs
+
+
 def test_plain_directory_store_lists_archives_from_disk(tmp_path):
     store = tmp_path / "store"
     for source, period, prefix in SEED:
