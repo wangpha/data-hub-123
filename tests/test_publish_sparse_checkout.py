@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -227,3 +228,52 @@ def test_workflow_publish_job_uses_sparse_checkout_and_never_deletes_data():
     assert "--diff-filter=D" in commit and "exit 1" in commit, "data/ 下出现暂存的删除必须让发布失败"
     cleanup = next(s for s in wf["jobs"]["cleanup"]["steps"] if s.get("name") == "检出私有数据仓")
     assert "sparse-checkout" not in cleanup["with"], "cleanup 要按磁盘轮转，仍是整个检出"
+
+
+def _publish_runs(merge_results: dict[str, str], cleanup_result: str = "success",
+                  should_run: str = "1", dry: str = "false") -> bool:
+    """按工作流里 publish 的 if 原文求值。只认它用到的这几种写法，出现别的写法直接报错。"""
+    wf = yaml.safe_load((_REPO / ".github" / "workflows" / "crawl.yml").read_text(encoding="utf-8"))
+    cond = wf["jobs"]["publish"]["if"]
+    results = {"cleanup": cleanup_result, **merge_results}
+
+    def atom(text: str) -> bool:
+        a = text.strip()
+        if a == "!cancelled()":
+            return True
+        if a == "needs.gate.outputs.should_run == '1'":
+            return should_run == "1"
+        if a == "github.event.inputs.dry_publish != 'true'":
+            return dry != "true"
+        m = re.fullmatch(r"!contains\(needs\.\*\.result, '(\w+)'\)", a)
+        if m:
+            return not any(r == m.group(1) for r in results.values())
+        m = re.fullmatch(r"needs\.(\w+)\.result == '(\w+)'", a)
+        if m:
+            return results.get(m.group(1)) == m.group(2)
+        raise AssertionError(f"if 里有没处理的写法：{a}")
+
+    # 条件是若干项用「且」连起来，其中一项是括号里的「或」；逐项求值
+    def value(part: str) -> bool:
+        p = part.strip()
+        if p.startswith("(") and p.endswith(")"):
+            return any(atom(x) for x in p[1:-1].split("||"))
+        return atom(p)
+
+    return all(value(p) for p in cond.split("&&"))
+
+
+def test_publish_runs_when_only_one_source_was_collected():
+    """补采按 period=<期号> source=<源> 只跑一个源：另外两个源的合并是 skipped，发布必须照常进行。
+
+    2026-12-14 真机 run 49145631190：条件里的 `!contains(needs.*.result, 'skipped')` 让单源运行永远发不出去。
+    """
+    ok = {"merge_dahkg": "success", "merge_aocai": "success", "merge_tuku": "success"}
+    assert _publish_runs(ok)
+    assert _publish_runs({"merge_dahkg": "skipped", "merge_aocai": "skipped", "merge_tuku": "success"}), "只采图库"
+    assert _publish_runs({"merge_dahkg": "skipped", "merge_aocai": "success", "merge_tuku": "skipped"}), "只采澳彩"
+    assert not _publish_runs({"merge_dahkg": "skipped", "merge_aocai": "skipped", "merge_tuku": "skipped"}), "一个源都没合并，没东西可发"
+    assert not _publish_runs({**ok, "merge_aocai": "failure"}), "有合并失败不发布"
+    assert not _publish_runs(ok, cleanup_result="failure"), "cleanup 失败不发布"
+    assert not _publish_runs(ok, should_run="0"), "gate 没放行不发布"
+    assert not _publish_runs(ok, dry="true"), "干跑不发布"

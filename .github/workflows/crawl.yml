@@ -3065,8 +3065,12 @@ jobs:
     #        并显式拒绝上游 skipped（gate 跳过时 merge 全 skipped）。
     # ⚠ 2026-12-14：cleanup 不再挡在计划前面（与计划并行），改在这里等它 ——
     #   轮转必须先于本次发布提交；cleanup 失败时本次也不发布。
+    # ⚠ 2026-12-14 真机 run 49145631190：原来条件里有 `!contains(needs.*.result, 'skipped')`，
+    #   只跑一个源时（补采按 period=<期号> source=<源>）另外两个源的合并本来就是 skipped
+    #   → 发布永远被跳过 → 补采采完发不出去、登记簿也销不了账。改成「至少一个源的合并成功、没有失败的」；
+    #   gate 跳过时 should_run 不是 1，本来就不会走到这里。
     needs: [gate, cleanup, merge_dahkg, merge_aocai, merge_tuku]
-    if: needs.gate.outputs.should_run == '1' && !cancelled() && github.event.inputs.dry_publish != 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'skipped')
+    if: needs.gate.outputs.should_run == '1' && !cancelled() && github.event.inputs.dry_publish != 'true' && !contains(needs.*.result, 'failure') && (needs.merge_dahkg.result == 'success' || needs.merge_aocai.result == 'success' || needs.merge_tuku.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
