@@ -101,8 +101,11 @@ def _build_store(tmp: Path) -> Path:
     return bare
 
 
-def _clone(bare: Path, dest: Path, sparse: bool) -> Path:
-    _git(tmp_parent(dest), "clone", "-q", "--no-checkout", str(bare), str(dest))
+def _clone(bare: Path, dest: Path, sparse: bool, blobless: bool = False) -> Path:
+    """blobless=True 与线上 actions/checkout 稀疏检出时一样：--filter=blob:none，本地没有文件内容，
+    用到哪个 git 才向远端取哪个。"""
+    extra = ["--filter=blob:none"] if blobless else []
+    _git(tmp_parent(dest), "clone", "-q", "--no-checkout", *extra, bare.as_uri(), str(dest))
     if sparse:
         _git(dest, "sparse-checkout", "set", "--cone", "state", "logs")
     _git(dest, "checkout", "-q", "main")
@@ -199,6 +202,60 @@ def test_sparse_checkout_publish_equals_full_checkout_publish(tmp_path, monkeypa
     assert after[_name("dahkg", 346)] != before[_name("dahkg", 346)], "重新打包的期换成了本轮的包"
     assert set(after) - set(before) == {_name("aocai", 347)}, "除了新期的包没有多出别的文件"
     assert not set(before) - set(after), "一个文件都没少"
+    # gitBlobs：历史期的对象号 = HEAD 树里的；本轮打包的两个 = 暂存进树里的
+    # （发布时是本地用 git hash-object 算的，必须与 git add 存进去的一致，否则下一轮核对会对不上）
+    blobs = man_sparse["gitBlobs"]
+    assert set(blobs) == {p for p in after if p.startswith("data/") and p.endswith(".tar.gz")}
+    for path, blob in blobs.items():
+        assert blob == after[path], path
+
+
+def test_next_round_checks_history_by_blob_id_and_never_fetches_blob_sizes(tmp_path, monkeypatch):
+    """第二轮起，历史期靠对象号核对，不再向 git 要字节数（数据仓检出时不带文件内容，
+    要字节数 = 把 80 多个包从远端全取回来，真机实测 47 秒）。
+
+    克隆方式与线上一致（--filter=blob:none + 稀疏检出）：第一轮没有对象号可对，
+    取字节数核对、取两个没登记的包来实测（git 按需向远端取）；第二轮一个都不用取。
+    """
+    monkeypatch.setattr(time, "time", lambda: 1797000000.0)
+    sparse = _clone(_build_store(tmp_path), tmp_path / "sparse", sparse=True, blobless=True)
+    incoming = _incoming(tmp_path)
+    ps.publish(incoming, sparse, log=lambda _m: None, slot="12:00")
+    _stage(sparse, sparse=True)
+    _git(sparse, "commit", "-q", "-m", "round1")            # 上一轮发布提交成 HEAD
+
+    def must_not_fetch(*_a, **_k):
+        raise AssertionError("对象号都登记过，不该再向 git 要字节数 / 取包")
+
+    monkeypatch.setattr(ps, "_archive_sizes", must_not_fetch)
+    monkeypatch.setattr(ps, "_measure_archive", must_not_fetch)
+    logs: list[str] = []
+    res = ps.publish(incoming, sparse, log=logs.append, slot="15:00")
+    assert any("本轮打包 2 个；历史期沿用上一版 3 个、重新实测 0 个" in line for line in logs), logs
+    assert res["manifest"]["aocai"]["count"] == 4 and res["manifest"]["dahkg"]["count"] == 1
+    man = json.loads((sparse / "manifest.json").read_text(encoding="utf-8"))
+    assert man["gitBlobs"][_name("aocai", 344)] == _tree(sparse, "HEAD")[_name("aocai", 344)]
+    assert man["completedSlots"] == {"date": ps._beijing_ymd(), "slots": ["12:00", "15:00"]}
+
+
+def test_history_archive_that_changed_behind_publishs_back_is_remeasured(tmp_path, monkeypatch):
+    """数据仓里一个历史期的包被换掉了（对象号与登记的不同）：这一期必须重新实测，不能沿用旧登记。"""
+    monkeypatch.setattr(time, "time", lambda: 1797000000.0)
+    sparse = _clone(_build_store(tmp_path), tmp_path / "sparse", sparse=True)
+    incoming = _incoming(tmp_path)
+    ps.publish(incoming, sparse, log=lambda _m: None, slot="12:00")
+    old344 = json.loads((sparse / "manifest.json").read_text(encoding="utf-8"))["sources"]["aocai"]["entries"]["澳门_2026_344期"]
+    _make_archive(sparse / _name("aocai", 344), "aocai-344-replaced-with-other-content")
+    _stage(sparse, sparse=True)
+    _git(sparse, "commit", "-q", "-m", "replaced")
+
+    logs: list[str] = []
+    res = ps.publish(incoming, sparse, log=logs.append, slot="15:00")
+    assert any("本轮打包 2 个；历史期沿用上一版 2 个、重新实测 1 个" in line for line in logs), logs
+    entry = res["manifest"]["aocai"]["entries"]["澳门_2026_344期"]
+    files, raw = ps._archive_stats(sparse / _name("aocai", 344))
+    assert entry["files"] == files and entry["rawBytes"] == raw
+    assert entry["sha256"] == ps._sha256(sparse / _name("aocai", 344)) != old344["sha256"]
 
 
 def test_plain_directory_store_lists_archives_from_disk(tmp_path):
@@ -208,9 +265,9 @@ def test_plain_directory_store_lists_archives_from_disk(tmp_path):
     (store / "data" / "tuku").mkdir(parents=True)
     found = ps._store_archives(store, store / "data")
     assert set(found) == {"aocai", "dahkg", "tuku"}
-    assert [n for n, _, _ in found["aocai"]] == ["澳门_2026_344期.tar.gz", "澳门_2026_345期.tar.gz", "澳门_2026_346期.tar.gz"]
-    assert all(blob == "" for archives in found.values() for _, _, blob in archives)
-    assert found["aocai"][0][1] == (store / _name("aocai", 344)).stat().st_size
+    assert [n for n, _ in found["aocai"]] == ["澳门_2026_344期.tar.gz", "澳门_2026_345期.tar.gz", "澳门_2026_346期.tar.gz"]
+    assert all(blob == "" for archives in found.values() for _, blob in archives), "不是 git 仓就没有对象号"
+    assert ps._archive_sizes(store, store / "data")[_name("aocai", 344)] == (store / _name("aocai", 344)).stat().st_size
 
 
 def test_workflow_publish_job_uses_sparse_checkout_and_never_deletes_data():

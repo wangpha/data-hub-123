@@ -61,8 +61,28 @@ def test_registers_dark_images_with_sample(tmp_path):
     )
     e = out["periods"][P347]["aocai"]
     assert e["count"] == 103 and e["sample"] == URL_A
+    assert e["samples"] == [URL_A]
     assert e["slot"] == "21:55(补跑)" and e["slotDate"] == "2026-12-13"
     assert _ledger(tmp_path / "store") == out, "必须真的落盘，不能只返回"
+
+
+def test_registers_many_sample_urls_deduped_and_capped(tmp_path):
+    """样例多存几个（最多 30 个，去重、保序、丢空值）：第一个样例所属的帖被源站删掉后，
+    恢复探测还要靠其余的样例。"""
+    ps = _ps()
+    urls = [f"https://api.mnvtp.com/IMService/forumimg/v27-{i:032x}.jpg" for i in range(35)]
+    audit = {"source": "aocai", "checks": {"imagesReconcile": {
+        "sourceDarkImages": 35,
+        "sourceDark": [{"url": u} for u in urls] + [{"url": ""}, {"url": urls[0]}, "junk", {"url": None}],
+    }}}
+    _write_audit(tmp_path, "aocai", audit)
+    out = ps.update_dark_ledger(
+        tmp_path / "store", [{"key": "aocai", "period": P347}],
+        tmp_path / "incoming-logs", slot="20:35", slot_date="2026-12-14",
+    )
+    e = out["periods"][P347]["aocai"]
+    assert e["count"] == 35 and e["sample"] == urls[0]
+    assert e["samples"] == urls[:30]
 
 
 def test_clears_entry_when_republished_clean(tmp_path):

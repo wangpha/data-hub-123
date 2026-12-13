@@ -123,13 +123,16 @@ def update_dark_ledger(
             log(f"[publish] {key}/{period}：审计里的 imagesReconcile 读不出来 → {DARK_LEDGER} 不动")
             continue
         if count > 0:
-            sample = next(
-                (str(x.get("url") or "") for x in samples if isinstance(x, dict) and x.get("url")),
-                "",
-            )
+            urls: list[str] = []
+            for x in samples:
+                url = str(x.get("url") or "").strip() if isinstance(x, dict) else ""
+                if url and url not in urls:
+                    urls.append(url)
+            # 样例多存几个：源站封盘后会删帖，只存一个的话它所属的帖一删，恢复探测就永远探不到
             periods.setdefault(period, {})[key] = {
                 "count": count,
-                "sample": sample,
+                "sample": urls[0] if urls else "",
+                "samples": urls[:30],
                 "slot": slot,
                 "slotDate": slot_date,
                 "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -218,11 +221,18 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "",
     # ⚠ 2026-12-14：期包清单改从数据仓的 git 树列（_store_archives），不再扫磁盘。
     #   publish 现在只稀疏检出 state/、logs/ 和根目录文件（data/ 下 80 多个历史期的包近 2 GB，
     #   整个检出实测 61~72 秒），磁盘上没有历史期的包。
-    #   历史期的 文件数/解压字节数/sha256 沿用上一版 manifest —— 那是上一次发布时从同一个包实测的；
-    #   包在数据仓里的字节数与登记的一致才沿用，对不上（或上一版没有这一期）就取出来重新实测。
-    #   本轮重新打包的期一律用本轮打包时的实测值。
+    #   历史期的 文件数/解压后字节数/sha256 沿用上一版 manifest —— 那是上一次发布时从同一个包实测的。
+    #   「还是同一个包」的判据：包在 git 里的对象号与上一版 manifest.gitBlobs 登记的一致
+    #   （对象号相同 = 字节完全相同）。对象号还没登记过的（用这个判据的第一轮），才取字节数核对一次；
+    #   上一版没有这一期、或对不上，就从 git 对象里取出来重新实测。本轮重新打包的期一律用本轮实测值。
+    #   为什么不直接问 git 每个包多大：数据仓检出时不带文件内容（--filter=blob:none），
+    #   问大小 git 就得把包从远端取回来 —— 一句 `ls-tree -l` 把 83 个包全取了（真机实测 47 秒）。
     existing = _store_archives(store, data)
+    is_git = (store / ".git").exists()
     prev_sources = _prev.get("sources") if isinstance(_prev.get("sources"), dict) else {}
+    old_blobs = _prev.get("gitBlobs") if isinstance(_prev.get("gitBlobs"), dict) else {}
+    blobs: dict[str, str] = {str(k): str(v) for k, v in old_blobs.items() if isinstance(k, str) and isinstance(v, str)}
+    sizes: dict[str, int] | None = None      # 只有对象号还没登记的包才需要字节数，用到才取
     manifest = {}
     n_carried = n_measured = 0
     for key in sorted(set(existing) | {x["key"] for x in published}):
@@ -230,29 +240,41 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "",
         _old_src = prev_sources.get(key)
         old_entries = _old_src.get("entries") if isinstance(_old_src, dict) and isinstance(_old_src.get("entries"), dict) else {}
         fresh = {x["period"]: x for x in published if x["key"] == key}
-        for name, size_bytes, blob in existing.get(key, []):
+        for name, blob in existing.get(key, []):
             period = name[: -len(ARCHIVE_SUFFIX)]
+            path = f"data/{key}/{name}"
             info = fresh.get(period) or {}
+            old = old_entries.get(period) if isinstance(old_entries.get(period), dict) else {}
             # ⚠ 2026-11-22 根因修复（实测数据仓 320-325 期 files=0 rawBytes=0）：
             #   原来对「本轮未重新打包的期」default 成 0，导致 manifest 元数据缺失。
             #   修法：没有本轮 info 时，必须有实测的文件数与解压字节数。
+            old_ok = (
+                old.get("archive") == name
+                and int(old.get("files") or 0) > 0
+                and int(old.get("rawBytes") or 0) > 0
+                and len(str(old.get("sha256") or "")) == 64
+            )
             if info.get("files") and info.get("rawBytes"):
                 _files, _raw, _bytes, _sha = int(info["files"]), int(info["rawBytes"]), int(info["archiveBytes"]), info["sha256"]
             else:
-                old = old_entries.get(period) if isinstance(old_entries.get(period), dict) else {}
-                if (
-                    old.get("archive") == name
-                    and int(old.get("archiveBytes") or 0) == size_bytes
-                    and int(old.get("files") or 0) > 0
-                    and int(old.get("rawBytes") or 0) > 0
-                    and len(str(old.get("sha256") or "")) == 64
-                ):
-                    _files, _raw, _bytes, _sha = int(old["files"]), int(old["rawBytes"]), size_bytes, old["sha256"]
+                _bytes = None
+                if old_ok and blob and blobs.get(path) == blob:
+                    _bytes = int(old["archiveBytes"])
                     n_carried += 1
-                else:
-                    facts = _measure_archive(store, key, name, size_bytes, blob)
+                elif old_ok:
+                    if sizes is None:
+                        sizes = _archive_sizes(store, data)
+                    if sizes.get(path) == int(old.get("archiveBytes") or -1):
+                        _bytes = sizes[path]
+                        n_carried += 1
+                if _bytes is None:
+                    facts = _measure_archive(store, key, name, blob)
                     _files, _raw, _bytes, _sha = facts["files"], facts["rawBytes"], facts["archiveBytes"], facts["sha256"]
                     n_measured += 1
+                else:
+                    _files, _raw, _sha = int(old["files"]), int(old["rawBytes"]), old["sha256"]
+                if blob:
+                    blobs[path] = blob
             entries[period] = {
                 "archive": name,
                 "archiveBytes": _bytes,
@@ -272,6 +294,11 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "",
                 }
         periods = sorted(entries, key=_period_no)
         manifest[key] = {"periods": periods, "count": len(periods), "entries": entries}
+    if is_git:
+        # 本轮打包的期：记下它在 git 里的对象号（本地算，不走网络），下一轮发布据此核对「还是同一个包」
+        for info in published:
+            archive = data / info["key"] / f"{info['period']}{ARCHIVE_SUFFIX}"
+            blobs[f"data/{info['key']}/{archive.name}"] = _git(store, "hash-object", str(archive)).decode("ascii").strip()
     log(f"[publish] 期包清单：本轮打包 {len(published)} 个；历史期沿用上一版 {n_carried} 个、重新实测 {n_measured} 个")
 
     store.mkdir(parents=True, exist_ok=True)
@@ -364,6 +391,9 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "",
                 # ⚠ 当天已完成的档位（门控自愈补跑据此判断，不再用时间推导）
                 "completedSlots": _prev_slots,
                 "sources": manifest,
+                # 每个期包在 git 里的对象号（{data/<源>/<包>: 对象号}）：下一轮发布据此核对历史期的包没变，
+                # 不用再把包取回来量字节数
+                "gitBlobs": dict(sorted(blobs.items())),
             },
             ensure_ascii=False,
             indent=2,
@@ -408,17 +438,19 @@ def _git(store: Path, *args: str) -> bytes:
     return subprocess.run(["git", "-C", str(store), *args], capture_output=True, check=True).stdout
 
 
-def _store_archives(store: Path, data: Path) -> dict[str, list[tuple[str, int, str]]]:
-    """数据仓里现有的源目录与期包：{源: [(包文件名, 字节数, git 对象号)]}，包按文件名排序。
+def _store_archives(store: Path, data: Path) -> dict[str, list[tuple[str, str]]]:
+    """数据仓里现有的源目录与期包：{源: [(包文件名, git 对象号)]}，包按文件名排序。
 
     数据仓是 git 检出时按 HEAD 的树列（`git ls-tree`）：publish 只稀疏检出 state/、logs/ 和根目录文件，
-    磁盘上没有历史期的包，但 git 对象是全的 —— 列目录、看字节数都不用碰磁盘。
+    磁盘上没有历史期的包，但树对象是全的 —— 列目录、看对象号都不用碰磁盘、不用走网络。
+    ⚠ 这里不取字节数：检出用的是 --filter=blob:none（不带文件内容），`ls-tree -l` 问大小会让 git
+    把每个包都从远端取回来（真机实测 47 秒）。字节数只在对象号还没登记时用 _archive_sizes 取一次。
     `-z` 必须带：不带的话 git 会把中文路径转成八进制转义。
     不是 git 仓（本地目录、自测）就按磁盘列，对象号留空。
 
     2026-12-14 之前是扫磁盘 `data/<源>/*.tar.gz`，每轮发布都要把整个数据仓检出来（61~72 秒）。
     """
-    found: dict[str, list[tuple[str, int, str]]] = {}
+    found: dict[str, list[tuple[str, str]]] = {}
     if (store / ".git").exists():
         import subprocess
 
@@ -430,29 +462,48 @@ def _store_archives(store: Path, data: Path) -> dict[str, list[tuple[str, int, s
             meta, _, path = record.partition(b"\t")
             if meta.split()[1:2] == [b"tree"]:
                 found.setdefault(path.decode("utf-8"), [])
-        for record in _git(store, "ls-tree", "-r", "-l", "-z", "HEAD", "--", "data").split(b"\0"):
+        for record in _git(store, "ls-tree", "-r", "-z", "HEAD", "--", "data").split(b"\0"):
             if not record:
                 continue
             meta, _, path = record.partition(b"\t")
             fields = meta.split()
-            if len(fields) != 4 or fields[1] != b"blob":
+            if len(fields) != 3 or fields[1] != b"blob":
                 continue
             parts = path.decode("utf-8").split("/")
             if len(parts) != 3 or parts[0] != "data" or not parts[2].endswith(ARCHIVE_SUFFIX):
                 continue
-            found.setdefault(parts[1], []).append((parts[2], int(fields[3]), fields[2].decode("ascii")))
+            found.setdefault(parts[1], []).append((parts[2], fields[2].decode("ascii")))
     else:
         for key_dir in sorted(p for p in data.iterdir() if p.is_dir()):
-            found[key_dir.name] = [(a.name, a.stat().st_size, "") for a in key_dir.glob(f"*{ARCHIVE_SUFFIX}")]
+            found[key_dir.name] = [(a.name, "") for a in key_dir.glob(f"*{ARCHIVE_SUFFIX}")]
     for archives in found.values():
         archives.sort(key=lambda x: x[0])
     return found
 
 
-def _measure_archive(store: Path, key: str, name: str, size: int, blob: str) -> dict:
-    """实测一个本轮没有重新打包的期包：文件数 / 解压后字节数 / sha256。
+def _archive_sizes(store: Path, data: Path) -> dict[str, int]:
+    """{data/<源>/<包>: 字节数}。git 仓按树取（git 会把包从远端取回来，所以只在对象号还没登记的那一轮用）；
+    不是 git 仓就看磁盘。"""
+    if not (store / ".git").exists():
+        return {f"data/{p.parent.name}/{p.name}": p.stat().st_size for p in data.glob(f"*/*{ARCHIVE_SUFFIX}")}
+    out: dict[str, int] = {}
+    for record in _git(store, "ls-tree", "-r", "-l", "-z", "HEAD", "--", "data").split(b"\0"):
+        if not record:
+            continue
+        meta, _, path = record.partition(b"\t")
+        fields = meta.split()
+        if len(fields) == 4 and fields[1] == b"blob":
+            try:
+                out[path.decode("utf-8")] = int(fields[3])
+            except ValueError:
+                continue
+    return out
 
-    只有「上一版清单里查不到这一期，或包的字节数与登记的对不上」才会走到这里。
+
+def _measure_archive(store: Path, key: str, name: str, blob: str) -> dict:
+    """实测一个本轮没有重新打包的期包：文件数 / 解压后字节数 / sha256 / 字节数。
+
+    只有「上一版清单里查不到这一期，或对不上」才会走到这里。
     磁盘上有这个包就读文件；没有（稀疏检出）就从 git 对象里取到临时目录再读 ——
     取出来的就是数据仓里提交的那一份，字节一致。
     """
@@ -466,7 +517,7 @@ def _measure_archive(store: Path, key: str, name: str, size: int, blob: str) -> 
     if archive.is_file():
         files, raw = _archive_stats(archive)
         return {"archiveBytes": archive.stat().st_size, "files": files, "rawBytes": raw, "sha256": _sha256(archive)}
-    return {"archiveBytes": size, "files": 0, "rawBytes": 0, "sha256": ""}
+    return {"archiveBytes": 0, "files": 0, "rawBytes": 0, "sha256": ""}
 
 
 def _archive_stats(archive: Path) -> tuple[int, int]:
