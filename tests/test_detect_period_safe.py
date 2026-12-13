@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cloud._period import PeriodAbort, detect_period_safe  # noqa: E402
+
+BJ = timezone(timedelta(hours=8))
 
 
 def _ledger(tmp_path: Path, period: int | None) -> Path:
@@ -122,12 +125,16 @@ def test_full_period_normalized(tmp_path):
     assert got["caliber"] == "full"
 
 
-# ---------------- 附加：20:50 锁定档位，强制用台账期号（PERIOD_LOCK_POLICY）----------------
+# ---------------- 附加：封盘档锁定档位，按日历用当天期号（PERIOD_LOCK_POLICY）----------------
 def test_lock_ledger_forces_ledger_period(tmp_path):
-    """锁定档位时，即使第 1 页已是新期，也不换期（防止当晚数据被拆成两期）。"""
+    """锁定档位时，即使第 1 页已是新期，也不换期（防止当晚数据被拆成两期）。
+
+    2026-12-13：采哪一期由档位所属日历日决定（期号 = 年内第几天），321 期 = 2026-11-17。
+    """
     got = detect_period_safe("dahkg", _ledger(tmp_path, 321), log=lambda m: None,
-                             first_page_rows=_rows(322, 322), lock_ledger=True)
-    assert got["period"] == 321, "锁定档位必须用台账期号"
+                             first_page_rows=_rows(322, 322), lock_ledger=True,
+                             slot="21:55", now=datetime(2026, 11, 17, 21, 56, tzinfo=BJ))
+    assert got["period"] == 321, "锁定档位必须采当天那一期"
     assert "锁定档位" in got["evidence"]["reason"]
 
 

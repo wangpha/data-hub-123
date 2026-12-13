@@ -754,13 +754,13 @@ def do_plan(args) -> int:
         # 阶段1 接线（2026-11-18）：期号判定改用「第 1 页唯一性 + 台账锁定」，
         # 替代原来的 detect_period。台账 = state/current_period_<源>.json（随数据仓提交）。
         ledger_path = _resolve_state_dir(args, work) / f"current_period_{source}.json"
-        # 档位锁定（PERIOD_LOCK_POLICY）：20:50 那轮强制用台账期号，不换期
+        # 档位锁定（PERIOD_LOCK_POLICY）：封盘档（21:55）采档位所属日历日的那一期，不换期
         slot = str(getattr(args, "slot", "") or "")
         policy = _period.lock_policy(slot)
         lock_ledger = (policy == "keep_ledger")
         if slot:
             log(f"[plan] 档位={slot} 策略={policy}" + ("（本轮锁定台账期号）" if lock_ledger else ""))
-        info = _period.detect_period_safe(source, ledger_path, log=log, lock_ledger=lock_ledger)
+        info = _period.detect_period_safe(source, ledger_path, log=log, lock_ledger=lock_ledger, slot=slot)
         period = int(info["period"])
         display = int(info["display"])
         evidence = info["evidence"]

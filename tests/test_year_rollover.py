@@ -63,6 +63,7 @@ def test_new_year_is_a_switch_not_a_regression(tmp_path, ledger, page, now):
     (10, _rows(5), _at(1, 12)),                     # 1 月里的真回退（台账也是 1 月的）
     (365, _rows(9), _at(1, 3)),                     # 1 月初页面期号比今天还新（源站矛盾）
     (365, _rows(20), _at(1, 1)),                    # 同上，差得更远
+    (365, _rows(5), _at(12, 28, year=2026)),        # 12 月底但还没到换期那天（真实换期在 12-31 21:35）
 ])
 def test_real_regressions_still_abort(tmp_path, ledger, page, now):
     with pytest.raises(_period.PeriodAbort) as ei:
@@ -85,6 +86,7 @@ def test_rollover_check_needs_calendar_agreement():
     yes = _period._is_year_rollover
     assert yes(365, 1, _at(1, 1))
     assert yes(365, 1, _at(12, 31, hour=21, minute=40, year=2026))
+    assert not yes(365, 1, _at(12, 28, year=2026))   # 12-25 起就算跨年的旧口径比真实换期早 6 天
     assert not yes(365, 2, _at(1, 1))       # 明天才到的期号
     assert not yes(31, 1, _at(1, 1))        # 台账也是 1 月的
     assert not yes(365, 1, _at(6, 15))

@@ -34,8 +34,25 @@ def _step(prefix: str) -> dict:
     return next(s for s in _publish_steps() if str(s.get("name", "")).startswith(prefix))
 
 
-def _run_guard(tmp_path: Path, slot: str) -> tuple[str, str]:
-    """按线上的方式执行 keep_state 那一步，返回 (keep_state 输出, 打印的那一行)。"""
+def _today_as_the_script_sees_it() -> str:
+    """脚本用 `TZ=Asia/Shanghai date` 取今天；测试按同一个命令取期望值
+    （Windows 的 Git Bash 里这个 TZ 不生效，按 UTC 算，与北京时间可以差一天）。"""
+    r = subprocess.run(["bash", "-c", "TZ=Asia/Shanghai date '+%Y-%m-%d'"],
+                       capture_output=True, text=True, timeout=30)
+    return r.stdout.strip()
+
+
+def _yesterday_as_the_script_sees_it() -> str:
+    r = subprocess.run(["bash", "-c", "TZ=Asia/Shanghai date -d 'yesterday' '+%Y-%m-%d'"],
+                       capture_output=True, text=True, timeout=30)
+    return r.stdout.strip()
+
+
+def _run_guard(tmp_path: Path, slot: str, slot_date: str = "") -> tuple[str, str]:
+    """按线上的方式执行 keep_state 那一步，返回 (keep_state 输出, 打印的那一行)。
+
+    `slot_date` 是 gate 给的档位日；空串 = 没给（本地/旧 workflow）。
+    """
     out = tmp_path / "github_output.txt"
     slots = _doc()["env"]["HUB_SLOTS"]
     r = subprocess.run(
@@ -46,6 +63,7 @@ def _run_guard(tmp_path: Path, slot: str) -> tuple[str, str]:
             "GITHUB_OUTPUT": str(out),
             "SLOT_NAME": slot,
             "SLOT_LIST": slots,
+            "SLOT_DATE": slot_date,
         },
     )
     assert r.returncode == 0, r.stderr
@@ -58,17 +76,33 @@ def _run_guard(tmp_path: Path, slot: str) -> tuple[str, str]:
     ("20:35", "1"),
     ("21:55", "1"),          # 封盘档是真实档位
     ("12:00(补跑)", "1"),     # gate 自愈补跑带后缀
+    ("21:55(补跑)", "1"),
+    (" 21:55 ", "1"),        # 手填带空格：归一化口径与 publish_store / lock_policy 一致
     ("verify", "0"),         # 手动验证
     ("manual", "0"),
     ("busy", "0"),
     ("none", "0"),
     ("", "0"),
+    ("   ", "0"),
     ("*", "0"),              # 档位名来自手动输入，不能被当成通配符
     ("12:005", "0"),
 ])
 def test_guard_decision(tmp_path, slot, keep):
     got, line = _run_guard(tmp_path, slot)
     assert got == keep, line
+
+
+def test_slot_that_belongs_to_another_day_never_writes_state(tmp_path):
+    """到点前手动跑 slot=21:55 补的是昨天那一档：测到的不是今晚封盘档的数据，不回写。"""
+    other = _yesterday_as_the_script_sees_it()
+    assert other != _today_as_the_script_sees_it()
+    got, line = _run_guard(tmp_path, "21:55", slot_date=other)
+    assert got == "0" and other in line, line
+
+
+def test_slot_dated_today_writes_state(tmp_path):
+    got, line = _run_guard(tmp_path, "21:55", slot_date=_today_as_the_script_sees_it())
+    assert got == "1", line
 
 
 def test_state_steps_are_gated():
@@ -82,4 +116,5 @@ def test_guard_reads_the_slot_table_not_a_literal_list():
     step = _step("判断是否回写 state")
     assert step["env"]["SLOT_LIST"] == "${{ env.HUB_SLOTS }}"
     assert step["env"]["SLOT_NAME"] == "${{ needs.gate.outputs.slot }}"
+    assert step["env"]["SLOT_DATE"] == "${{ needs.gate.outputs.slot_date }}"
     assert "12:00" not in step["run"]

@@ -315,6 +315,29 @@ def lock_policy(slot: str) -> str:
     return PERIOD_LOCK_POLICY.get(str(slot or "").split("(")[0].strip(), "allow_switch")
 
 
+def slot_day(slot: str, now: datetime | None = None) -> datetime:
+    """档位所属的北京日历日。
+
+    到点之后（含补跑）是今天；**到点之前**触发的只能是手动跑（白天验证 slot=21:55），
+    它补的是昨天那一档 → 昨天。期号按日历编号，封盘档采哪一期由这个日期决定。
+    """
+    _now = (now or beijing_now()).astimezone(_BJ)
+    _name = str(slot or "").split("(")[0].strip()
+    try:
+        _h, _m = (int(x) for x in _name.split(":")[:2])
+    except ValueError:
+        return _now
+    if _now.hour * 60 + _now.minute < _h * 60 + _m:
+        return _now - timedelta(days=1)
+    return _now
+
+
+def calendar_period(day: datetime, caliber_of: int) -> int:
+    """日历期号：期号 = 年内第几天。口径跟给定期号 —— 短期号 346，整期号 2026346。"""
+    _doy = day.timetuple().tm_yday
+    return day.year * 1000 + _doy if int(caliber_of) >= 1_000_000 else _doy
+
+
 def _display(period: int) -> int:
     """展示口径：整期号 2026322 -> 322。"""
     return int(normalize_period(period)) or int(period)
@@ -363,7 +386,9 @@ def _is_year_rollover(ledger_period: int, period: int, now: datetime) -> bool:
     只在下面两种日历条件下成立，其余一律照旧按回退中止：
       · 北京时间的 1 月，页面期号在 1 ~ 今天之间（今年已经到过的那一天）；
         台账 ≥ 32 就不可能是今年 1 月的期（1 月只有 31 天）
-      · 北京时间 12 月 25 日以后，页面是 001~007（源站 21:35 换期后的当晚补跑）
+      · 北京时间 12 月 31 日（源站 21:35 换期后的当晚补跑），页面是 001~007
+        ⚠ 2026-12-13：原来写的是「25 日以后」，比真实换期早了 6 天 ——
+          这一周里源站若把期号标成 001~007，回退会被当成跨年放行。收到 31 日当天。
     """
     if ledger_period < 32:
         return False
@@ -371,7 +396,7 @@ def _is_year_rollover(ledger_period: int, period: int, now: datetime) -> bool:
         now = now.astimezone(_BJ)
     if now.month == 1:
         return 1 <= period <= now.day
-    if now.month == 12 and now.day >= 25:
+    if now.month == 12 and now.day >= 31:
         return 1 <= period <= 7
     return False
 
@@ -439,6 +464,7 @@ def detect_period_safe(
     first_page_rows: list[dict] | None = None,
     lock_ledger: bool = False,
     now: datetime | None = None,
+    slot: str = "",
 ) -> dict:
     """安全期号判定：第 1 页唯一性 + 台账锁定（8 种情况，见 v5 任务书阶段 1）。
 
@@ -466,12 +492,20 @@ def detect_period_safe(
     rows = first_page_rows if first_page_rows is not None else _fetch_first_page(source)
     periods = {int(r["periods"]) for r in (rows or []) if int(r.get("periods") or 0) > 0}
 
-    # 台账锁定（20:50 那轮）：不换期，直接用台账期号 —— 避免当晚数据被拆成两期
+    # 台账锁定（封盘档）：不换期，采的是档位所属日历日的那一期 —— 避免当晚数据被拆成两期
+    # ⚠ 2026-12-13：期号 = 年内第几天，这一期由日历唯一确定。原来直接返回台账期号：
+    #   台账被 21:35 之后的补跑推到新一期（或白天五档全没发布、停在昨天那一期）时，
+    #   封盘档会采错的一期，还把 21:55 记成已完成。现在以日历为准：
+    #   不一致时明说并纠正，计划阶段随后把纠正后的期号写回台账。
     if lock_ledger and ledger_period:
-        say(f"[期号/{source}] 锁定档位：强制使用台账期号 {ledger_period}（第1页 {sorted(periods)} 忽略）")
-        return {"period": int(ledger_period), "display": _display(ledger_period),
-                "caliber": _caliber(ledger_period),
-                "evidence": {"reason": "锁定档位，强制用台账期号", "firstPage": sorted(periods),
+        _want = calendar_period(slot_day(slot, _now), ledger_period)
+        if _want != ledger_period:
+            say(f"[期号/{source}] ⚠ 台账期号 {ledger_period} 与档位所属日的期号 {_want} 不一致 → 按日历纠正")
+        else:
+            say(f"[期号/{source}] 锁定档位：台账期号 {ledger_period} 与日历一致")
+        return {"period": int(_want), "display": _display(_want),
+                "caliber": _caliber(_want),
+                "evidence": {"reason": "锁定档位，按日历用当天期号", "firstPage": sorted(periods),
                              "ledger": ledger_period, "source": source, "code": "locked_ledger"}}
 
     def _result(period: int, reason: str, **extra) -> dict:

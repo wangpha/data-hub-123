@@ -117,8 +117,8 @@ on:
   # 修法（纯云端，绝不依赖任何本地电脑/计划任务）：
   #   · cron 改每 10 分钟（高频 cron 调度压力小、延迟小；实测高频远比低频可靠）
   #   · 新增 `gate` job 用**北京时间**判断是否该跑五档，不该跑直接 exit 0
-  #   · 五档命中窗口各宽 10 分钟（覆盖 cron 延迟）：
-  #       12:00-12:09 / 15:00-15:09 / 18:00-18:09 / 19:50-19:59 / 20:35-20:44 / 21:55-22:04
+  #   · 六档命中窗口各宽 30 分钟（WIN=29，见 gate）：
+  #       12:00-12:29 / 15:00-15:29 / 18:00-18:29 / 19:50-20:19 / 20:35-21:04 / 21:55-22:24
 #   ⚠ 20:10 档（原设计 20:15，已改）：窗口 20:10-20:39，cron 每 5 分钟必命中，
 #     而 20:20 起跑 15-20 分钟会压到 21:31 开奖，故提前到 20:10）
   #   · 仓库是 public → Actions 分钟数免费，144 次/天的空跑无成本
@@ -152,17 +152,14 @@ on:
     #     alarm.yml（配置 8 次/天）实际触发约 2.4 次/天
     #   → 高频 cron 被大量丢弃，触发率反而更低。
     #
-    #   五档窗口各 29 分钟。:03/:33 两次下，
-    #   12:00 窗口 720..749 → :03(=723) 命中；
-    #   15:00 窗口 900..929 → :03(=903) 命中；
-    #   18:00 窗口 1080..1109 → :03(=1083) 命中；
-    #   19:50 窗口 1190..1219 → 20:03(=1203) 命中（:03 那次）；
-     #   20:35 窗口 1235..1264 → 21:03(=1263) 命中；
-     #   21:55 窗口 1315..1344 → 22:03(=1323) 命中。
-    #   → 每档至少命中 1 次。
+    #   六档窗口各 30 分钟（WIN=29）。名义上 :03 / :33 都落在窗口里：
+    #   12:00 → 12:03、15:00 → 15:03、18:00 → 18:03、19:50 → 20:03、20:35 → 21:03、21:55 → 22:03。
+    #   但 schedule 实际每档的命中率只有约 5%（近 425 小时只触发 40 次，分钟数随机），
+    #   「每档至少命中 1 次」并不成立。
     #
-    #   真正的主力仍是 alarm.yml（每小时轮询，命中率更高）。
-    #   这个 schedule 的作用是「兜底」——降低频率反而提高单次命中率。
+    #   真正的主力是 alarm.yml 的接力链（每分钟轮询、准点触发）；这个 schedule 只做兜底：
+    #   窗口内的补触发、窗口过后的自愈补跑。一档失败后的第一次补跑由本文件末尾的
+    #   retry 作业负责，不依赖这里的 schedule。
     - cron: '3,33 * * * *'
 
 # ⚠ 2026-11-20 根因修复：原来 group 是 crawl-<ref>，导致**所有 run 严格串行**。
@@ -594,6 +591,24 @@ jobs:
           NOW_EPOCH=$(TZ=Asia/Shanghai date +%s)
           echo "当前北京时间: $NOW_S"
 
+          # 档位所属日（北京日历）：到点之后（含补跑）是今天；到点**之前**触发的只能是手动跑
+          # （白天验证 slot=21:55），它补的是昨天那一档。publish 据此决定档位记在哪一天、
+          # state 要不要回写 —— 不属于今天的档位两样都不做，否则今晚真正的封盘档会被当成已跑过。
+          slot_date_of() {
+            local base sm
+            base=$(printf '%s' "${1%%(*}" | tr -d '[:space:]')
+            case "$base" in
+              [0-9]:[0-9][0-9]|[0-9][0-9]:[0-9][0-9]) ;;
+              *) echo "$NOW_YMD"; return ;;
+            esac
+            sm=$(( 10#${base%%:*} * 60 + 10#${base##*:} ))
+            if [ "$sm" -gt "$NOW_MIN" ]; then
+              TZ=Asia/Shanghai date -d "@$((NOW_EPOCH - 86400))" '+%Y-%m-%d'
+            else
+              echo "$NOW_YMD"
+            fi
+          }
+
 
 
           # ------------------------------------------------------------------
@@ -635,27 +650,25 @@ jobs:
             echo "✅ 命中五档窗口 $HIT_NAME → 放行"
             echo "should_run=1" >> "$GITHUB_OUTPUT"
             echo "slot=$HIT_NAME" >> "$GITHUB_OUTPUT"
+            echo "slot_date=$NOW_YMD" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
 
           # 手动/外部触发（IS_MANUAL=1）：不要求落在窗口内，直接放行
-          # slot 优先用 inputs.slot，否则用「最接近的已过档位」标注
+          # ⚠ 2026-12-13 复查：slot 留空一律记 manual，不再标成「最接近的已过档位」。
+          #   原来标成真实档位后，keep_state 会回写 state、publish 会把它记进 completedSlots ——
+          #   非常规时点的手动运行就绕过了「只有真实档位才记账」；21:35~21:54 之间触发时，
+          #   还会按 allow_switch 换到新一期并把台账写成新一期（封盘档采错期的入口）。
+          #   要按档位记账就手填档位名。
           if [ "$IS_MANUAL" = "1" ]; then
-            if [ -n "$MANUAL_SLOT" ]; then
-              SLOT_OUT="$MANUAL_SLOT"
-            else
-              SLOT_OUT="manual"
-              i=0
-              for sm in $SLOTS_MIN; do
-                i=$((i+1))
-                nm=$(echo "$SLOTS_NAME" | cut -d' ' -f$i)
-                if [ "$NOW_MIN" -ge "$sm" ]; then SLOT_OUT="$nm"; fi
-              done
-            fi
-            echo "手动/外部触发 → 放行（slot=$SLOT_OUT，不要求落在窗口内）"
+            # 手填的档位名去首尾空白（与 keep_state / publish_store / lock_policy 同口径）
+            SLOT_OUT="${MANUAL_SLOT#"${MANUAL_SLOT%%[![:space:]]*}"}"
+            SLOT_OUT="${SLOT_OUT%"${SLOT_OUT##*[![:space:]]}"}"
+            echo "手动/外部触发 → 放行（slot=${SLOT_OUT:-manual}，不要求落在窗口内）"
             echo "should_run=1" >> "$GITHUB_OUTPUT"
-            echo "slot=$SLOT_OUT" >> "$GITHUB_OUTPUT"
+            echo "slot=${SLOT_OUT:-manual}" >> "$GITHUB_OUTPUT"
+            echo "slot_date=$(slot_date_of "${SLOT_OUT:-manual}")" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "未在五档窗口内（当前 $NOW_MIN 分，窗口 5 个），检查是否需要补跑…"
@@ -680,7 +693,12 @@ jobs:
           DONE_SLOTS=""
           DONE_DATE=""
           if [ -n "${DATA_TOKEN:-}" ]; then
-            DONE_SLOTS=$(echo "$BODY" | python3 -c "import sys,json;d=json.load(sys.stdin) if sys.stdin else {};cs=(d.get('completedSlots') or {});print((cs.get('date') or ''),' ',' '.join(cs.get('slots') or [])) if isinstance(cs,dict) else '')" 2>/dev/null || true)
+            # ⚠ 2026-12-13：这一行原来多一个右括号（`else '')`），Python 一直报 SyntaxError，
+            #   又被 2>/dev/null 吞掉 → completedSlots 从 11-24 上线起**从未被读到过**，
+            #   gate 一直在走下面的时间推导兜底：最后一次发布时间之前的档位全算「跑过」，
+            #   失败的档位永远不补（12-09 的 15:00 / 18:00 / 19:50 就是这样漏掉的）。
+            #   现在不再隐藏报错：解析失败会在 gate 日志里直接看到 Python 的 traceback。
+            DONE_SLOTS=$(echo "$BODY" | python3 -c "import sys,json;d=json.load(sys.stdin) if sys.stdin else {};cs=(d.get('completedSlots') or {});print((cs.get('date') or ''),' ',' '.join(cs.get('slots') or [])) if isinstance(cs,dict) else ''" || true)
           fi
           if [ -n "$DONE_SLOTS" ]; then
             DONE_DATE=$(echo "$DONE_SLOTS" | cut -d' ' -f1)
@@ -706,12 +724,21 @@ jobs:
 
           # 找「已过窗口 + 今天没跑」的最早一档来补跑
           NEED_NAME=""
+          LAST_SLOT_MIN=$(echo "$SLOTS_MIN" | awk '{print $NF}')
           i=0
           for sm in $SLOTS_MIN; do
             i=$((i+1))
             nm=$(echo "$SLOTS_NAME" | cut -d' ' -f$i)
             # 该档窗口已过（now > slot + WIN）
             if [ "$NOW_MIN" -le $((sm + WIN)) ]; then
+              continue
+            fi
+            # ⚠ 2026-12-13 复查：非末档的补跑必须在末档前 WIN 分钟启动（现在 = 21:26 之前）。
+            #   源站 21:35 换期。之后才起跑的补跑，计划阶段会按源站当前期号换到新一期，
+            #   三源都过的话还会把台账落库成新一期 —— 随后的封盘档就采错期。
+            #   补不上的档位照实留在「今天没跑」里；封盘档会把这一期完整采一遍。
+            if [ "$sm" != "$LAST_SLOT_MIN" ] && [ "$NOW_MIN" -ge $((LAST_SLOT_MIN - WIN)) ]; then
+              echo "⏭ $nm 档今天没跑过，但已过补跑截止（末档前 $WIN 分钟）→ 不补"
               continue
             fi
             # 该档是否已跑：
@@ -738,6 +765,7 @@ jobs:
             echo "🔁 自愈补跑：$NEED_NAME 档今天还没跑过 → 补跑"
             echo "should_run=1" >> "$GITHUB_OUTPUT"
             echo "slot=${NEED_NAME}(补跑)" >> "$GITHUB_OUTPUT"
+            echo "slot_date=$NOW_YMD" >> "$GITHUB_OUTPUT"
           else
             echo "⏭ 五档都已跑过或未到时间 → 跳过本轮"
             echo "should_run=0" >> "$GITHUB_OUTPUT"
@@ -3045,14 +3073,21 @@ jobs:
         env:
           SLOT_NAME: ${{ needs.gate.outputs.slot }}
           SLOT_LIST: ${{ env.HUB_SLOTS }}
+          SLOT_DATE: ${{ needs.gate.outputs.slot_date }}
         run: |
-          _s="${SLOT_NAME%(补跑)}"
+          # 档位名归一化与 publish_store / lock_policy 同一个口径：取左括号之前，再去首尾空白
+          _s="${SLOT_NAME%%(*}"
+          _s="${_s#"${_s%%[![:space:]]*}"}"
+          _s="${_s%"${_s##*[![:space:]]}"}"
           _keep=0
           for _n in $SLOT_LIST; do
             if [ "$_n" = "$_s" ]; then _keep=1; fi
           done
+          # 不属于今天的档位（到点前手动跑的）不回写：它测到的不是这个档位的数据
+          _today=$(TZ=Asia/Shanghai date '+%Y-%m-%d')
+          if [ -n "${SLOT_DATE:-}" ] && [ "$SLOT_DATE" != "$_today" ]; then _keep=0; fi
           echo "keep_state=$_keep" >> "$GITHUB_OUTPUT"
-          echo "slot=${_s} → 回写 state=$_keep"
+          echo "slot=${_s}（档位日 ${SLOT_DATE:-$_today}）→ 回写 state=$_keep"
       - name: 下载各源跨轮状态（按源分目录，避免互相覆盖）
         if: always() && steps.keep_state.outputs.keep_state == '1'
         continue-on-error: true
@@ -3151,7 +3186,9 @@ jobs:
           # ⚠ 2026-11-24 根因修复：把本次完成的档位名传给 publish，
           #   写进 manifest.completedSlots，门控的自愈补跑据此精确判断。
           SLOT="${{ needs.gate.outputs.slot }}"
-          echo "本次档位 = ${SLOT:-（空）}"
+          # 档位属于哪一天由 gate 按触发时刻给出（跨零点才发布、到点前手动跑的都要记对日子）
+          export HUB_SLOT_DATE="${{ needs.gate.outputs.slot_date }}"
+          echo "本次档位 = ${SLOT:-（空）}（档位日 ${HUB_SLOT_DATE:-今天}）"
           python cloud/publish_store.py --incoming work/incoming --store work/store \
             --slot "$SLOT" 2>&1 | tee work/publish_store.log
 
@@ -3260,3 +3297,84 @@ jobs:
           name: publish-${{ github.run_id }}
           path: repo/work/store/manifest.json
           if-no-files-found: warn
+
+  # ⚠ 2026-12-13 复查：准点档位失败后自动补触发一次。
+  #   原来一档失败后只能等 schedule 的自愈补跑（实测每档命中率约 5%）；封盘档 21:55 失败后
+  #   当晚补上的概率约 14%，过了零点 gate 换日就再也不补 —— 末档之后到封盘的尾巴永久缺。
+  #   现在一轮里有作业失败，就在本轮末尾把同一个档位以「(补跑)」再触发一次：
+  #     · 带原轮的全部输入：dry 轮补出来还是 dry，验证不会被补成真发布
+  #     · 只补准点那一轮：档位名本身带「(补跑)」、不在档位表里（manual / verify）、
+  #       或不属于今天的，都不补 → 一档最多连锁一次，不会无限重试
+  #     · 触发是本作业的最后一个动作：新轮的 gate 会把「还没退出的父 run」算成并发，
+  #       所以触发完立即退出，不做任何收尾
+  retry:
+    name: "Job14 失败后补触发一次"
+    needs: [gate, merge_dahkg, merge_aocai, merge_tuku, publish]
+    if: always() && !cancelled() && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: 同一档位以「(补跑)」再触发一次
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLOT: ${{ needs.gate.outputs.slot }}
+          SLOT_DATE: ${{ needs.gate.outputs.slot_date }}
+          SLOT_LIST: ${{ env.HUB_SLOTS }}
+          IN_SOURCE: ${{ github.event.inputs.source }}
+          IN_LIMIT: ${{ github.event.inputs.limit }}
+          IN_CACHE_BUSTER: ${{ github.event.inputs.cache_buster }}
+          IN_PERIOD: ${{ github.event.inputs.period }}
+          IN_MERGE_MODE: ${{ github.event.inputs.merge_mode }}
+          IN_DRY_PUBLISH: ${{ github.event.inputs.dry_publish }}
+          IN_NO_OCR: ${{ github.event.inputs.no_ocr }}
+          IN_NO_IMAGES: ${{ github.event.inputs.no_images }}
+          IN_REBUILD_CACHE: ${{ github.event.inputs.rebuild_cache }}
+          IN_NO_SHARD: ${{ github.event.inputs.no_shard }}
+        run: |
+          set -eu
+          base="${SLOT%%(*}"
+          ok=0
+          for _n in $SLOT_LIST; do
+            if [ "$_n" = "$base" ]; then ok=1; fi
+          done
+          # 补跑自身、手动验证、留空的手动触发都不连锁
+          if [ "$ok" != "1" ] || [ "$SLOT" != "$base" ]; then
+            echo "⏭ slot=${SLOT:-（空）} 不是准点档位 → 不补触发"
+            exit 0
+          fi
+          # 到点前手动跑的档位（补的是昨天那一档）不补
+          _today=$(TZ=Asia/Shanghai date '+%Y-%m-%d')
+          if [ -n "${SLOT_DATE:-}" ] && [ "$SLOT_DATE" != "$_today" ]; then
+            echo "⏭ slot=$SLOT 属于 $SLOT_DATE（不是今天）→ 不补触发"
+            exit 0
+          fi
+          PAYLOAD=$(python3 -c '
+          import json, os
+          TEXT = ("source", "limit", "cache_buster", "period", "merge_mode")
+          BOOL = ("dry_publish", "no_ocr", "no_images", "rebuild_cache", "no_shard")
+          inputs = {"slot": os.environ["SLOT"] + "(补跑)"}
+          for key in TEXT:
+              value = os.environ.get("IN_" + key.upper(), "").strip()
+              if value:
+                  inputs[key] = value
+          for key in BOOL:
+              value = os.environ.get("IN_" + key.upper(), "").strip().lower()
+              if value in ("true", "false"):
+                  inputs[key] = value == "true"
+          # schedule / 闹钟起的准点轮没有 source 输入，而这个输入的默认值是 tuku
+          inputs.setdefault("source", "all")
+          print(json.dumps({"ref": "main", "inputs": inputs}))
+          ')
+          echo "以 slot=${SLOT}(补跑) 再触发一次；输入：$PAYLOAD"
+          CODE=$(curl -sS -L -o /dev/null -w "%{http_code}" --max-time 40 \
+            -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/crawl.yml/dispatches" \
+            -d "$PAYLOAD" || echo "000")
+          echo "dispatch crawl.yml HTTP $CODE"
+          [ "${CODE:0:1}" = "2" ]

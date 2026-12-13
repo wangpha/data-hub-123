@@ -156,6 +156,12 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "") -> dict:
     #   修法：统一用北京时区取日期（与 gate 完全一致）。
     _today = _beijing_ymd()
     _slot_name = str(slot or "").strip()
+    # ⚠ 2026-12-13 复查：档位记在哪一天，看 gate 触发时给的日子，不看 publish 时刻。
+    #   · 补跑跨过零点才发布（23:3x 起跑的 21:55(补跑)）→ 原来会把档位记到新一天，
+    #     新一天的同档从一开始就「已完成」，失败也不再补。
+    #   · 白天手动跑 slot=21:55 补的是昨天那一档 → 记进今天就会让今晚的封盘档被跳过。
+    #   gate 没给日子（本地/测试）时按今天算。
+    _slot_date = (os.environ.get("HUB_SLOT_DATE") or "").strip() or _today
     # 只保留当天；跨天自动清零
     if _prev_slots.get("date") != _today:
         _prev_slots = {"date": _today, "slots": []}
@@ -195,7 +201,9 @@ def publish(incoming: Path, store: Path, log=print, slot: str = "") -> dict:
     #    → 补跑成功的档位记不进台账 → 下次又被判没跑 → 再补 → 无穷循环。
     #    （单测 _test_slot_whitelist.py「带(补跑)后缀 归一化」当场抓到的回归）
     _clean = _slot_name.split("(")[0].strip()
-    if _clean and _clean in _SLOT_WHITELIST:
+    if _clean and _clean in _SLOT_WHITELIST and _slot_date != _today:
+        log(f"[publish] slot={_slot_name!r} 属于 {_slot_date}、不是今天（{_today}）→ 不写入今天的 completedSlots")
+    elif _clean and _clean in _SLOT_WHITELIST:
         if _clean not in _slot_list:
             _slot_list.append(_clean)
             _slot_list.sort()
