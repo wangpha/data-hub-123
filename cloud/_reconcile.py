@@ -273,6 +273,11 @@ def _sender_of(row: dict, source: str = "") -> str:
             return str(value)
     return ""
 
+#: 独立扫描列表时，同一种排序里同时在取的页数（dahkg / aocai 各是两种排序，合计 8 路并发，
+#: 低于分片阶段 13 个 dahkg 分片同时在翻同一个列表接口的并发）。
+SCAN_PAGE_WORKERS = 4
+
+
 def independent_scan_dahkg(
     period: int,
     max_pages: int = 200,
@@ -314,12 +319,13 @@ def independent_scan_dahkg(
         ever_hit = False
         pages = 0
         t0 = time.time()
-        for page in range(1, max_pages + 1):
-            data = _fetch_page_retry(
-                lambda p=page, s=sort_type: dahkg._api_post(
+
+        def _one_page(p: int):
+            return _fetch_page_retry(
+                lambda pp=p, s=sort_type: dahkg._api_post(
                     {
                         "uri": dahkg.URI_LIST,
-                        "currentPage": p,
+                        "currentPage": pp,
                         "pageSize": dahkg.PAGE_SIZE,
                         "sortType": s,
                         "lastRefreshTime": 0,
@@ -328,47 +334,52 @@ def independent_scan_dahkg(
                 "dahkg",
                 say,
                 errs,
-                {"sortType": sort_type, "page": page},
+                {"sortType": sort_type, "page": p},
             )
-            if data is None:
-                continue
-            rows = (data.get("data") or {}).get("list") or []
-            pages = page
-            if not rows:
-                break
-            hit = 0
-            for row in rows:
-                if normalize_period(row.get("periods")) != want:
-                    continue
-                hit += 1
-                aid = int(row.get("singaporeId") or 0)
-                # 时间对齐：采集开始后新发的帖子不计入"应有集合"（当期还在长）
-                ts = _ts_dahkg(row)
-                if created_before and ts and ts > created_before:
-                    if aid:
-                        late[aid] = ts
-                    continue
-                if aid:
-                    ids[aid] = {
-                        "imgTotal": int(row.get("imgTotal") or 0),
-                        "senderId": _sender_of(row, "dahkg"),
-                        "replyPoint": int(row.get("replyPoint") or 0),
-                        "nicePoint": int(row.get("nicePoint") or 0),
-                        "isCurrPeriods": row.get("isCurrPeriods"),
-                        # ⚠ 2026-12-11：记录扫描时刻的 updateTime，
-                        # 供防线2 判定「源站是否在采集之后改过这个帖」。
-                        # 实测 19:50 档 tuku 帖 43157645：
-                        #   产物 updateTime 1796823824003（采集时版本）
-                        #   源站 updateTime 1796904448722（12-10 20:07 追加 3 张图）
-                        # 两者不等 → declared 反映的是改后状态，不能判我们漏图。
-                        "updateTime": row.get("updateTime"),
-                    }
-            if hit:
-                ever_hit = True
-            streak = 0 if hit else streak + 1
-            if streak >= empty_streak_stop and ever_hit:
-                say(f"[独立扫描] sortType={sort_type} 连续 {streak} 页无本期帖子，停止于第 {page} 页")
-                break
+
+        # 2026-12-14：页与页同时在取、按页码顺序处理（见 _PageStreamer）。
+        # 20:35 档实测：计划阶段一遍 144s、合并阶段又一遍 159s，单页 1.65s 全是在等网络。
+        with _PageStreamer(max_pages, _one_page) as next_page:
+            for page in range(1, max_pages + 1):
+                data = next_page(page)
+                if data is not None:
+                    rows = (data.get("data") or {}).get("list") or []
+                    pages = page
+                    if not rows:
+                        break
+                    hit = 0
+                    for row in rows:
+                        if normalize_period(row.get("periods")) != want:
+                            continue
+                        hit += 1
+                        aid = int(row.get("singaporeId") or 0)
+                        # 时间对齐：采集开始后新发的帖子不计入"应有集合"（当期还在长）
+                        ts = _ts_dahkg(row)
+                        if created_before and ts and ts > created_before:
+                            if aid:
+                                late[aid] = ts
+                            continue
+                        if aid:
+                            ids[aid] = {
+                                "imgTotal": int(row.get("imgTotal") or 0),
+                                "senderId": _sender_of(row, "dahkg"),
+                                "replyPoint": int(row.get("replyPoint") or 0),
+                                "nicePoint": int(row.get("nicePoint") or 0),
+                                "isCurrPeriods": row.get("isCurrPeriods"),
+                                # ⚠ 2026-12-11：记录扫描时刻的 updateTime，
+                                # 供防线2 判定「源站是否在采集之后改过这个帖」。
+                                # 实测 19:50 档 tuku 帖 43157645：
+                                #   产物 updateTime 1796823824003（采集时版本）
+                                #   源站 updateTime 1796904448722（12-10 20:07 追加 3 张图）
+                                # 两者不等 → declared 反映的是改后状态，不能判我们漏图。
+                                "updateTime": row.get("updateTime"),
+                            }
+                    if hit:
+                        ever_hit = True
+                    streak = 0 if hit else streak + 1
+                    if streak >= empty_streak_stop and ever_hit:
+                        say(f"[独立扫描] sortType={sort_type} 连续 {streak} 页无本期帖子，停止于第 {page} 页")
+                        break
         per_sort[f"sortType{sort_type}"] = {
             "pages": pages,
             "count": len(ids),
@@ -803,7 +814,8 @@ def independent_scan_aocai(
     page_errors: list[dict] = []
     late_ids: dict[int, float] = {}
 
-    for paixu in (1, 2):
+    def _scan_paixu(paixu: int) -> tuple[dict[int, dict], dict[int, float], list[dict], int, float]:
+        """扫一个排序的全部页；结果最后按 paixu=1、2 的顺序合并，与原来串行时一致。"""
         t0 = time.time()
         streak = 0
         # ⚠ 2026-11-30 根因修复（**跨期边界导致 merge 防线1 扫 0 帖 → 整轮超时**）：
@@ -818,53 +830,75 @@ def independent_scan_aocai(
         #        这不放宽任何判定标准：漏帖对账仍用完整 unionIds。
         ever_hit = False
         pages = 0
+        local_ids: dict[int, dict] = {}
+        local_late: dict[int, float] = {}
+        local_errors: list[dict] = []
         step = int(forum_mod.PAGE_SIZE)
-        for index in range(max_pages):
-            began = index * step
-            listing = _fetch_page_retry(
+
+        def _one_page(page: int):
+            # 取页器从 1 起编号；aocai 的偏移从第 0 页算起（began = 页序 × 每页行数）
+            began = (page - 1) * step
+            return _fetch_page_retry(
                 lambda b=began, p=paixu: forum_mod.parse_list_payload(
                     forum_mod.fetch_luntan_page(b, delay=0.05, paixu=p)
                 ),
                 "aocai",
                 say,
-                page_errors,
+                local_errors,
                 {"paixu": paixu, "began": began},
             )
-            if listing is None:
-                continue
-            if not listing:
-                break
-            pages += 1
-            hit = 0
-            for raw in listing:
-                if not isinstance(raw, dict):
+
+        # 2026-12-14：页与页同时在取、按页码顺序处理（见 _PageStreamer）。
+        # 20:35 档实测：两个排序各 67 页串行取共约 106s，单页 0.78s 全是在等网络。
+        with _PageStreamer(max_pages, _one_page) as next_page:
+            for page in range(1, max_pages + 1):
+                listing = next_page(page)
+                if listing is None:
                     continue
-                got = normalize_period(forum_mod.infer_item_period(raw, want))
-                if got != want:
-                    continue
-                hit += 1
-                tid = int(forum_mod.as_int(raw.get("tid")) or 0)
-                if not tid:
-                    continue
-                # 时间对齐：采集开始之后才发布的帖子不计入「应有集合」（当期还在长）
-                ts = _ts_aocai(raw)
-                if created_before and ts and ts > created_before:
-                    late_ids[tid] = ts
-                    continue
-                ids.setdefault(
-                    tid,
-                    {
-                        "imgTotal": 0,     # 澳彩列表行没有图片总数，图片在详情里
-                        "senderId": _sender_of(raw, "aocai"),
-                        "huifushu": int(forum_mod.as_int(raw.get("huifushu")) or 0),
-                    },
-                )
-            if hit:
-                ever_hit = True
-            streak = 0 if hit else streak + 1
-            if streak >= empty_streak_stop and ever_hit:
-                break
-        per_sort[f"paixu{paixu}"] = {"pages": pages, "elapsed": round(time.time() - t0, 2)}
+                if not listing:
+                    break
+                pages += 1
+                hit = 0
+                for raw in listing:
+                    if not isinstance(raw, dict):
+                        continue
+                    got = normalize_period(forum_mod.infer_item_period(raw, want))
+                    if got != want:
+                        continue
+                    hit += 1
+                    tid = int(forum_mod.as_int(raw.get("tid")) or 0)
+                    if not tid:
+                        continue
+                    # 时间对齐：采集开始之后才发布的帖子不计入「应有集合」（当期还在长）
+                    ts = _ts_aocai(raw)
+                    if created_before and ts and ts > created_before:
+                        local_late[tid] = ts
+                        continue
+                    local_ids.setdefault(
+                        tid,
+                        {
+                            "imgTotal": 0,     # 澳彩列表行没有图片总数，图片在详情里
+                            "senderId": _sender_of(raw, "aocai"),
+                            "huifushu": int(forum_mod.as_int(raw.get("huifushu")) or 0),
+                        },
+                    )
+                if hit:
+                    ever_hit = True
+                streak = 0 if hit else streak + 1
+                if streak >= empty_streak_stop and ever_hit:
+                    break
+        return local_ids, local_late, local_errors, pages, round(time.time() - t0, 2)
+
+    # 两个排序互不依赖：原来 `for paixu in (1, 2)` 串行，现在并行跑，结果仍按 1、2 的顺序合并。
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _pool:
+        _by_paixu = dict(zip((1, 2), _pool.map(_scan_paixu, (1, 2))))
+    for paixu in (1, 2):
+        local_ids, local_late, local_errors, pages, elapsed = _by_paixu[paixu]
+        for tid, meta in local_ids.items():
+            ids.setdefault(tid, meta)
+        late_ids.update(local_late)
+        page_errors.extend(local_errors)
+        per_sort[f"paixu{paixu}"] = {"pages": pages, "elapsed": elapsed}
         say(f"[独立扫描/aocai] paixu={paixu}: {pages} 页，累计本期 {len(ids)} 帖")
 
     if late_ids:
@@ -949,6 +983,55 @@ def _fetch_page_retry(fetch, label: str, say, page_errors: list[dict], meta: dic
     page_errors.append({**meta, "error": f"{type(last).__name__}: {str(last)[:200]}"})
     say(f"[独立扫描/{label}] **重试 {PAGE_RETRIES} 次仍失败**，记入 pageErrors：{meta}")
     return None
+
+
+class _PageStreamer:
+    """按页码顺序交出第 1..max_pages 页的取数结果，同时在取后面几页。
+
+    列表接口按页码直取、页与页之间没有游标，单页耗时几乎全是网络往返：
+    实测（2026-12-14 本机 dahkg）4 页顺序取 2.15s、同时取墙钟 0.82s；runner 上单页约 1.65s。
+    处理顺序仍是页码从小到大，调用方照常在某一页 break —— 停止条件、并集、判定都不用动，
+    只是停止之后最多多取 `workers - 1` 页，多取的页不交出去、不参与任何判定。
+
+    用法：
+        with _PageStreamer(max_pages, fetch_one) as next_page:
+            for page in range(1, max_pages + 1):
+                data = next_page(page)
+    `fetch_one(page)` 抛异常时在 `next_page` 里原样抛出（与顺序取一致）。
+    """
+
+    def __init__(self, max_pages: int, fetch_one: Callable[[int], Any], workers: int | None = None):
+        self._max_pages = int(max_pages)
+        self._fetch_one = fetch_one
+        # 不写成默认参数：默认参数在定义时就固定了，改模块常量（如测试里）不会生效
+        self._workers = max(1, int(SCAN_PAGE_WORKERS if workers is None else workers))
+        self._pool: concurrent.futures.ThreadPoolExecutor | None = None
+        self._inflight: dict[int, concurrent.futures.Future] = {}
+        self._submitted = 0            # 已提交的最大页码
+
+    def __enter__(self) -> "_PageStreamer":
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=self._workers)
+        self._inflight = {}
+        for page in range(1, min(self._max_pages, self._workers) + 1):
+            self._submitted = page
+            self._inflight[page] = self._pool.submit(self._fetch_one, page)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        # 等还在途的几页收尾（最多 workers - 1 个请求），不留后台线程
+        self._pool.shutdown(wait=True)
+
+    def __call__(self, page: int) -> Any:
+        fut = self._inflight.pop(page, None)
+        if fut is None and page == self._submitted + 1 and page <= self._max_pages:
+            # workers=1 时没有预取，这一页要到此刻才提交（与一页一页取完全相同）
+            self._submitted = page
+            fut = self._pool.submit(self._fetch_one, page)
+        # 等第 page 页期间，另有 workers - 1 页在途（含失败重试中的），合计正好 workers 路
+        while len(self._inflight) < self._workers - 1 and self._submitted < self._max_pages:
+            self._submitted += 1
+            self._inflight[self._submitted] = self._pool.submit(self._fetch_one, self._submitted)
+        return fut.result() if fut is not None else None
 
 
 # ---------------------------------------------------------------------------

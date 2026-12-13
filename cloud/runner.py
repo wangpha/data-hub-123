@@ -4311,16 +4311,21 @@ def _extract_shard_artifacts(work: Path, source: str, log) -> tuple[list[list[di
     cache_tars = sorted(incoming.rglob(f"cache_{source}_*.tar.gz"))
     log(f"[merge-summary] 找到 products 包 {len(prod_tars)} 个 / cache 包 {len(cache_tars)} 个")
 
+    # ⚠ 2026-12-14：包内成员一律顺序读一遍（`for member in t` + `extractfile(member)`），
+    #   不再 `getnames()` 之后按名字 `extractfile(name)`：按名字取在 tarfile 内部是把全部成员
+    #   从头线性找一遍，一片 1.1 万个 OCR 文件 → 每片上亿次比较。20:35 档合并 dahkg 这一步实测 108 秒；
+    #   按真实规模（13 片 × 11450 个文件）本机合成复测：按名回取 63.1s → 顺序读 12.0s，结果逐条相同。
     for tf in prod_tars:
         with _tar.open(tf, "r:gz") as t:
             posts = None
             meta = None
-            for name in t.getnames():
+            for member in t:
+                name = member.name
                 if name.endswith("/posts.json"):
-                    d = _json.loads(t.extractfile(name).read())
+                    d = _json.loads(t.extractfile(member).read())
                     posts = d if isinstance(d, list) else (d.get("posts") or [])
                 elif name.endswith("/run_meta.json"):
-                    meta = _json.loads(t.extractfile(name).read())
+                    meta = _json.loads(t.extractfile(member).read())
             if posts is None:
                 # 2026-11-19 实测：分片被 job timeout kill 时，`if: always()` 仍会打一个**空** products 包
                 # （`work/out` 里没有产物）。这不是错误配置，而是「该片没跑完」——跳过并告警，
@@ -4337,12 +4342,13 @@ def _extract_shard_artifacts(work: Path, source: str, log) -> tuple[list[list[di
     image_members: list[tuple[Path, str]] = []      # (tar 路径, 成员名)
     for tf in cache_tars:
         with _tar.open(tf, "r:gz") as t:
-            for name in t.getnames():
+            for member in t:
+                name = member.name
                 if "/images/" in name and not name.endswith("/") and "/.cache/" not in name:
                     image_members.append((tf, name))
                 if "/ocr/" in name and name.endswith(".json"):
                     try:
-                        d = _json.loads(t.extractfile(name).read())
+                        d = _json.loads(t.extractfile(member).read())
                     except Exception:  # noqa: BLE001
                         continue
                     if not isinstance(d, dict):
@@ -4352,7 +4358,7 @@ def _extract_shard_artifacts(work: Path, source: str, log) -> tuple[list[list[di
                         ocr_rows[img.split("/images/", 1)[-1]] = d.get("rows") or []
                 elif name.endswith("/list.json"):
                     try:
-                        d = _json.loads(t.extractfile(name).read())
+                        d = _json.loads(t.extractfile(member).read())
                     except Exception:  # noqa: BLE001
                         continue
                     rows = d if isinstance(d, list) else (d.get("rows") or d.get("items") or [])
