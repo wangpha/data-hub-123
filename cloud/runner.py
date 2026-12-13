@@ -5548,6 +5548,29 @@ def do_merge_summary(args) -> int:
         passed = False
         _image_check = {"passed": False, "error": f"{type(_exc).__name__}: {_exc}"}
 
+    # ⚠ 2026-12-13 真机 run 49123627496：摘要模式（线上实际跑的就是它）原来**不落审计文件**，
+    #   只有 legacy do_run 才写 audit_<源>_*.json。结果 publish 读不到「源站持续不交付」张数
+    #   → 登记簿被写成空的 periods:{}，103 张缺图从此没人补（空的等于「无待补」）。
+    #   审计是防线结论唯一的机器可读载体（publish 的登记、监控的核查都靠它），
+    #   摘要模式必须和 legacy 一样落盘。
+    try:
+        _audit_file = work / "audit" / f"audit_{source}_{time.strftime('%Y%m%d_%H%M%S')}.json"
+        _guard.save_json(_audit_file, {
+            "source": source,
+            "mode": "summary",
+            "period": int(plan.get("period") or 0) if isinstance(plan, dict) else 0,
+            "generatedAt": _beijing_now_iso(),
+            "checks": {"imagesReconcile": _image_check},
+            "passed": passed,
+        })
+        log(
+            f"[merge] 审计已落盘 {_audit_file.name}（源站持续不交付 "
+            f"{int(_image_check.get('sourceDarkImages') or 0)} 张）"
+        )
+    except Exception as _exc:  # noqa: BLE001 - 审计落盘失败不能拖垮 merge，但必须明说
+        log(f"[merge] ⚠ 审计落盘失败（不影响产物，但 publish 将无法登记缺图）："
+            f"{type(_exc).__name__}: {_exc}")
+
     log("[防线3] ===== 新增内容不漏（R13）=====")
     try:
         # 单调性：与上一轮快照比，产物帖数不能少（少了就是丢了新增或旧帖）

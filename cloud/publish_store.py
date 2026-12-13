@@ -107,12 +107,14 @@ def update_dark_ledger(
     periods = ledger.get("periods")
     if not isinstance(periods, dict):
         periods = {}
+    handled = 0
     for info in published:
         key, period = str(info.get("key") or ""), str(info.get("period") or "")
         audit = _latest_audit(incoming_logs, key)
         if not audit:
             log(f"[publish] {key}/{period}：没找到本轮合并审计 → {DARK_LEDGER} 不动（不登记也不销账）")
             continue
+        handled += 1
         try:
             check = ((audit.get("checks") or {}).get("imagesReconcile")) or {}
             count = int(check.get("sourceDarkImages") or 0)
@@ -142,6 +144,13 @@ def update_dark_ledger(
                  "签名交付 503，我方取不到。源站恢复后按期号补采重发；重发后对应条目自动销账。",
         "periods": periods,
     }
+    if not handled:
+        # ⚠ 2026-12-13 真机 run 49123627496：一个审计都没读到（当时摘要模式不落审计）
+        #   却把登记簿写成了 periods:{} —— 空的等于「无待补」，缺图从此没人补。
+        #   读不到就什么都不做，留给下一轮；宁可晚一轮，也不能留下「看起来已清零」的假象。
+        log(f"[publish] ⚠ 本轮一个合并审计都没读到 → 不创建/不改 {DARK_LEDGER}"
+            f"（避免空登记簿被当成「无待补」）")
+        return {"periods": periods, "untouched": True}
     text = json.dumps(new, ensure_ascii=False, indent=2)
     if text != raw:
         state_dir.mkdir(parents=True, exist_ok=True)

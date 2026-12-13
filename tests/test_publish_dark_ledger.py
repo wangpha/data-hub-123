@@ -148,6 +148,35 @@ def test_cli_writes_ledger_the_way_the_workflow_runs_it(tmp_path):
     assert "登记 pending_dark.json" in r.stdout
 
 
+def test_no_empty_ledger_when_no_audit_at_all(tmp_path):
+    """一个审计都没读到 → 不许创建登记簿。
+
+    ⚠ 2026-12-13 真机 run 49123627496：摘要模式当时不落审计，publish 把登记簿写成
+    periods:{}，空的等于「无待补」，103 张缺图从此没人补。宁可晚一轮，也不能留下
+    「看起来已清零」的假象。
+    """
+    ps = _ps()
+    store = tmp_path / "store"
+    logs: list[str] = []
+    out = ps.update_dark_ledger(store, [{"key": "aocai", "period": P347}], None, log=logs.append)
+    assert out.get("untouched") is True
+    assert not (store / "state" / "pending_dark.json").exists(), "读不到审计时不得创建空登记簿"
+    assert any("不创建" in x for x in logs)
+
+
+def test_summary_mode_writes_audit_for_publish():
+    """摘要模式（线上实际跑的）必须落审计文件：publish 的登记、监控的核查都只认它。"""
+    src = (_REPO / "cloud" / "runner.py").read_text(encoding="utf-8")
+    i = src.index("\ndef do_merge_summary(")
+    nxt = src.find("\ndef ", i + 10)
+    block = src[i:nxt if nxt > 0 else len(src)]
+    marker = 'work / "audit" / f"audit_{source}_{time.strftime'
+    assert marker in block, "摘要模式必须把防线结论写成 audit_<源>_<时间>.json"
+    j = block.index(marker)
+    assert '"mode": "summary"' in block[j:j + 700]
+    assert '"imagesReconcile": _image_check' in block[j:j + 700]
+
+
 def test_corrupt_ledger_file_is_rebuilt_not_fatal(tmp_path):
     ps = _ps()
     store = tmp_path / "store"
