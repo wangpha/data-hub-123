@@ -6194,6 +6194,7 @@ def do_run(args, mode: str = "run") -> int:
         f" / **能下到却没下 {image_check.get('retryableImages', 0)}**"
         f" / 源站404或空文件 {image_check.get('unrecoverableImages', 0)}"
         f" / 源站5xx {image_check.get('unavailableImages', 0)}"
+        f" / 源站持续不交付(OSS私有区) {image_check.get('sourceDarkImages', 0)}"
         f" / 网络未确认 {image_check.get('unknownImages', 0)}"
         f" / 文件缺失 {image_check['missingFiles']}"
         f" / 无声明口径帖子 {image_check.get('noDeclaredPosts', 0)}"
@@ -6201,6 +6202,7 @@ def do_run(args, mode: str = "run") -> int:
     )
     for label, key in (("源站物理不可救（404/空文件）", "unrecoverable"),
                        ("源站 5xx 不可用", "unavailable"),
+                       ("源站持续不交付（只在 OSS 私有区、签名交付 503）", "sourceDark"),
                        ("网络未确认", "unknown")):
         items = image_check.get(key) or []
         if items:

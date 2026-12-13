@@ -26,6 +26,80 @@ _PROBE_MAX_REDIRECTS = 3
 
 
 # ---------------------------------------------------------------------------
+# aocai 旧图床的「源站侧持续不交付」判别（2026-12-13 实测）
+# ---------------------------------------------------------------------------
+#: 旧图床 URL → OSS 私有交付区的对象名映射，实测确认：
+#:   https://api.mnvtp.com/IMService/forumimg/v27-<32hex>.jpg
+#:   → https://lhzs-tk2.oss-cn-beijing.aliyuncs.com/pic/im-delivery-v1/<32hex>.jpg
+#: 依据：2026-12-13 22:00 实测，3 个真实 hash 全部 403 AccessDenied（对象存在），
+#:       伪造 hash 404 NoSuchKey；`v27-<hash>.jpg` 形态在 OSS 上 404（前缀要去掉）。
+_V27_IMG_RE = re.compile(
+    r"^https?://api\.mnvtp\.com/IMService/forumimg/v27-([0-9a-fA-F]{32})\.jpg$"
+)
+_OSS_DELIVERY_BASE = "https://lhzs-tk2.oss-cn-beijing.aliyuncs.com/pic/im-delivery-v1"
+_oss_probe_discriminates: bool | None = None
+
+
+def _oss_delivery_state(url: str, timeout: float = 10.0) -> str:
+    """aocai 旧图床的图，在源站 OSS 私有交付区里到底在不在。
+
+    返回 "exists"（403，对象存在）/ "missing"（404，对象不存在）/
+         "opaque"（匿名无法区分存在性）/ "n/a"（不是 aocai 旧图床 URL）。
+
+    为什么要有这一步（2026-12-13 实证，不是推测）：
+      源站从 12-13 凌晨起把新上传的回复图只放进 OSS 私有区，nginx 对
+      /IMService/forumimg/ 回 503 + X-Forum-Delivery: oss-only（签名交付故障），
+      明文 80 直连源站本地是 404（Tomcat 没这个文件）。这类图我方无凭据、无授权、
+      无备用通道，与「源站瞬时波动（下一档会恢复）」不是一回事。
+      混在一起会让末档零容忍把整天的发布全部卡死（源站可交付的数据也发不出去）。
+    """
+    import requests
+
+    m = _V27_IMG_RE.match(url)
+    if not m:
+        return "n/a"
+    try:
+        resp = requests.head(
+            f"{_OSS_DELIVERY_BASE}/{m.group(1).lower()}.jpg",
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        try:
+            return "exists" if resp.status_code == 403 else (
+                "missing" if resp.status_code == 404 else "opaque"
+            )
+        finally:
+            resp.close()
+    except Exception:  # noqa: BLE001 - 探测失败就按无法判断处理，不猜
+        return "opaque"
+
+
+def _oss_state_is_discriminative(timeout: float = 10.0) -> bool:
+    """匿名访问能否区分 OSS 对象的存在性（用随机 hash 做对照，只探一次）。
+
+    ⚠ 必须做对照：如果桶整体变成私有，不存在的 key 也会回 403，
+      那时 403 就不能当作「对象存在」的证据 —— 宁可退回 unavailable 保守判失败。
+    """
+    global _oss_probe_discriminates
+    if _oss_probe_discriminates is not None:
+        return _oss_probe_discriminates
+    import requests
+
+    fake = os.urandom(16).hex()
+    try:
+        resp = requests.head(
+            f"{_OSS_DELIVERY_BASE}/{fake}.jpg", timeout=timeout, allow_redirects=False
+        )
+        try:
+            _oss_probe_discriminates = resp.status_code == 404
+        finally:
+            resp.close()
+    except Exception:  # noqa: BLE001
+        _oss_probe_discriminates = False
+    return bool(_oss_probe_discriminates)
+
+
+# ---------------------------------------------------------------------------
 # 源站图片求证的安全边界（防 SSRF）
 # ---------------------------------------------------------------------------
 #: 允许求证的图床域名后缀。probe 的 url 来自我们自己抓取的产物（源站图片地址），
@@ -1128,6 +1202,17 @@ def probe_image_urls(
                     if attempt < attempts:
                         _time.sleep(1.0 * attempt)
                         continue
+                    # ⚠ 2026-12-13（用户规则：交下一档是没办法，不是每次都交）：
+                    #   源站 5xx 不等于「波动」。若这张图被源站放进了 OSS 私有交付区、
+                    #   且匿名访问能确认对象确实存在（403 ≠ 404，附带随机对照），
+                    #   那就是源站侧持续不交付 —— 下一档也取不到，必须单独记账。
+                    #   只对 aocai 旧图床形态生效：其它源的 5xx 一律保持 unavailable。
+                    if _V27_IMG_RE.match(url) and _oss_state_is_discriminative():
+                        _state = _oss_delivery_state(url)
+                        if _state == "exists":
+                            verdict = "source_dark"
+                        elif _state == "missing":
+                            verdict = "absent"
                     break
                 verdict = "unknown"
                 break
@@ -1145,6 +1230,11 @@ def probe_image_urls(
         result[url] = {**detail, "kind": verdict}
         if verdict == "absent":
             say(f"[求证图片] absent {detail.get('httpStatus', '')} -> 源站已无此图（记清单，不判失败）：{url[-60:]}")
+        elif verdict == "source_dark":
+            say(
+                f"[求证图片] source_dark {detail.get('httpStatus', '')} -> 图只在源站 OSS 私有区"
+                f"（对象存在、匿名 403、签名交付 503），源站侧持续不交付，记清单：{url[-60:]}"
+            )
         elif verdict != "recoverable":
             say(f"[求证图片] {verdict} {detail.get('httpStatus', '')} -> 源站此刻取不到，本档不通过：{url[-60:]}")
 
@@ -1441,6 +1531,9 @@ def reconcile_images(
     unknown_total = 0
     # 源站瞬时故障没下到的图（交下一档 / 最后一档判失败）。
     transient_total = 0
+    # 源站侧持续不交付（图只在源站 OSS 私有区、匿名 403、签名交付 503）：
+    # 下一档也取不到，不属于「波动」，如实记账但不阻塞发布（2026-12-13）。
+    source_dark_total = 0
     # 源站限流（HTTP 429）单独计数（如实上报）。
     rate_limited_total = 0
     missing_file_total = 0
@@ -1711,6 +1804,10 @@ def reconcile_images(
             _err = shard_errors.get(_u) or ""
             if kind == "absent":
                 unrecoverable_total += 1      # 源站已无此图 → 记清单，不算缺失
+            elif kind == "source_dark":
+                # ⚠ 必须先于 shard_error_is_transient 判：分片记录的一定是 503（transient），
+                #   但那会把「源站只在 OSS 私有区持有、签名交付故障」错误归成「波动」。
+                source_dark_total += 1
             elif kind == "recoverable" and not shard_error_is_transient(_err):
                 retryable_total += 1          # 图在源站、分片却没记源站故障 → 我方缺陷
             elif shard_error_is_transient(_err):
@@ -1732,6 +1829,7 @@ def reconcile_images(
     unknown = [{"url": u, **i} for u, i in probe.items() if i.get("kind") == "unknown"]
     recoverable = [{"url": u, **i} for u, i in probe.items() if i.get("kind") == "recoverable"]
     transient = [{"url": u, **i} for u, i in probe.items() if i.get("kind") == "transient"]
+    source_dark = [{"url": u, **i} for u, i in probe.items() if i.get("kind") == "source_dark"]
     return {
         "postsChecked": len(rows),
         "declaredTotal": sum(r["declared"] for r in rows),
@@ -1751,18 +1849,20 @@ def reconcile_images(
         "placeholderPostsCount": len(placeholder_posts),
         "mismatchPostList": mismatch_posts[:30],
         "mismatchPostListCount": len(mismatch_posts),
-        "notDownloadedImages": retryable_total + unrecoverable_total + unavailable_total + unknown_total + transient_total,
+        "notDownloadedImages": retryable_total + unrecoverable_total + unavailable_total + unknown_total + transient_total + source_dark_total,
         "retryableImages": retryable_total,
         "rateLimitedImages": rate_limited_total,
         "unrecoverableImages": unrecoverable_total,
         "unavailableImages": unavailable_total,
         "unknownImages": unknown_total,
         "transientImages": transient_total,
+        "sourceDarkImages": source_dark_total,
         "unrecoverable": unrecoverable[:30],
         "unavailable": unavailable[:30],
         "unknown": unknown[:30],
         "recoverable": recoverable[:30],
         "transient": transient[:30],
+        "sourceDark": source_dark[:30],
         "missingFiles": missing_file_total,
         "noDeclaredPosts": no_declared,
         "filesChecked": files_checkable,
@@ -1771,6 +1871,9 @@ def reconcile_images(
         # 判失败：文件缺失 / 声明数不符 / 我方原因没下到的图（retryable）/ 无法确认
         # （unavailable、unknown）。源站确认已无此图（absent、corrupt）不算失败；
         # 源站瞬时故障（transient）非最后一档交下一档、最后一档判失败。
+        # 源站侧持续不交付（source_dark：图只在源站 OSS 私有区、匿名 403、签名交付 503）
+        # 不进任何失败项：我方无凭据也无法取得，且下一档同样取不到（不是波动）。
+        # 它必须出现在日志/汇总里（sourceDarkImages），不许静默吞掉。
         "passed": (
             mismatch_total == 0
             and missing_file_total == 0
