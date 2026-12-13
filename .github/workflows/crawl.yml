@@ -449,6 +449,9 @@ jobs:
           if [ "${{ github.event_name }}" != "schedule" ]; then
             IS_MANUAL=1
             MANUAL_SLOT="${{ github.event.inputs.slot || '' }}"
+            # 手填的档位名去首尾空白（与 keep_state / publish_store / lock_policy 同口径）
+            MANUAL_SLOT="${MANUAL_SLOT#"${MANUAL_SLOT%%[![:space:]]*}"}"
+            MANUAL_SLOT="${MANUAL_SLOT%"${MANUAL_SLOT##*[![:space:]]}"}"
             echo "手动/外部触发（${{ github.event_name }}）→ 标记为手动，仍需通过防重复检查"
           fi
 
@@ -475,6 +478,15 @@ jobs:
             #   修法：判定「在跑」时**排除只挂着 JobC 的 run** ——
             #   只有 JobC 在跑 = 业务已结束、只是在等下一个档位，不该算并发。
             #   判据：该 run 里存在非 JobC 的 job 且 status != completed。
+            #
+            # ⚠ 2026-12-13 根因修复（同一个坑的第二次：Job14 补触发的新 run 被自己父 run 拦下）：
+            #   真机 run 49044928422：父 run 49043900739 的「合并 aocai」失败 → Job14 以
+            #   slot=21:55(补跑) dispatch → 新 run 的 gate 查到「在跑的 run 数 = 1」→ 跳过 →
+            #   全部 job skipped。补触发等于没加。
+            #   父 run 到这一步业务 job 全部 completed（Job14 的 needs 就是它们），没完成的只剩
+            #   Watchdog（要等整轮收尾才退）和 Job14 自己。而新 run 的 gate 在窗口内会判
+            #   「本档已有 run 在跑」、窗口外会判「非档位窗口 + 有 run 在跑」，两种都是跳过。
+            #   修法同上：未完成 job 只数业务 job，不数收尾类（_TAIL_JOBS）。
             RUNNING=0
             # ⚠ 2026-12-07：加 `-L` 跟随重定向。仓库改名后旧名端点返回 301/307，
             #   不带 -L 会拿到重定向体（JSON 里没有 workflow_runs）→ 误判「无并发」。
@@ -488,6 +500,8 @@ jobs:
             #   ⚠ 更正：该重复轮自己的 150 张图 `<empty>` 是**容量截断**（32 帖）造成，
             #     与并发无关，已由容量估算修复解决；这里要解决的是「抢并发位拖慢主 run」。
             #   这里记录每个在跑 run 的启动时刻，供下面判断它是不是「本档已经跑着的那个」。
+            # 收尾类 job 的名字前缀（不采集、不发布）：只剩它们没完成的 run 不算在跑。
+            _TAIL_JOBS="Watchdog Job14"
             _RUN_STARTS=""
             _RUN_STARTS_CN=""
             for _row in $(curl -sS -L --max-time 30 \
@@ -498,14 +512,18 @@ jobs:
                 | python3 -c "import sys,json;d=json.load(sys.stdin);print(chr(10).join(str(r.get('id'))+'|'+str(r.get('created_at')) for r in (d.get('workflow_runs') or []) if str(r.get('id'))!='$SELF_RUN'))" 2>/dev/null || true); do
               _rid=${_row%%|*}
               _created=${_row#*|}
-              # 这个 run 里有没有未完成的 job？（JobC 已于 2026-11-26 移除，无需排除）
+              # 这个 run 里有没有未完成的**业务** job？
+              #   收尾类 job 不算（_TAIL_JOBS）：Watchdog 等整轮结束才退，Job14 只做补触发。
+              #   只剩它们没完成 = 这一轮的业务已经结束，不是并发。
+              #   （JobC 已于 2026-11-26 移除。）
+              #   test_slot_bookkeeping.py 核对这两个前缀与下面的作业名一致。
               _ACT=$(curl -sS -L --max-time 30 \
                   -H "Authorization: Bearer $GH_TOKEN" \
                   -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$REPO_SLUG/actions/runs/$_rid/jobs?per_page=100" \
                   2>/dev/null \
-                | python3 -c "import sys,json;d=json.load(sys.stdin);js=d.get('jobs') or [];print(sum(1 for j in js if j.get('status')!='completed'))" 2>/dev/null || echo "0")
-              echo "  run $_rid: 未完成 job 数 = ${_ACT:-0}（启动 $_created）"
+                | TAIL_JOBS="$_TAIL_JOBS" python3 -c "import sys,json,os;d=json.load(sys.stdin);js=d.get('jobs') or [];tail=os.environ['TAIL_JOBS'].split();print(sum(1 for j in js if j.get('status')!='completed' and (j.get('name') or '').split(' ')[0] not in tail))" 2>/dev/null || echo "0")
+              echo "  run $_rid: 未完成业务 job 数 = ${_ACT:-0}（启动 $_created）"
               if [ "${_ACT:-0}" -gt 0 ] 2>/dev/null; then
                 RUNNING=$((RUNNING + 1))
                 _re=$(date -d "$_created" +%s 2>/dev/null || echo 0)
@@ -650,9 +668,16 @@ jobs:
             fi
           done
           if [ -n "$HIT_NAME" ]; then
-            echo "✅ 命中五档窗口 $HIT_NAME → 放行"
+            # ⚠ 2026-12-13：带「(补跑)」的手动触发保留原名。这个后缀是 Job14 的防连锁标记：
+            #   改写成准点档位名的话，补跑轮自己失败时它的 Job14 会把自己当成准点轮再触发一次，
+            #   窗口内快速失败就会一轮接一轮。
+            _WIN_SLOT="$HIT_NAME"
+            case "$MANUAL_SLOT" in
+              *"(补跑)"*) _WIN_SLOT="$MANUAL_SLOT" ;;
+            esac
+            echo "✅ 命中五档窗口 $HIT_NAME → 放行（slot=$_WIN_SLOT）"
             echo "should_run=1" >> "$GITHUB_OUTPUT"
-            echo "slot=$HIT_NAME" >> "$GITHUB_OUTPUT"
+            echo "slot=$_WIN_SLOT" >> "$GITHUB_OUTPUT"
             echo "slot_date=$NOW_YMD" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -665,13 +690,11 @@ jobs:
           #   还会按 allow_switch 换到新一期并把台账写成新一期（封盘档采错期的入口）。
           #   要按档位记账就手填档位名。
           if [ "$IS_MANUAL" = "1" ]; then
-            # 手填的档位名去首尾空白（与 keep_state / publish_store / lock_policy 同口径）
-            SLOT_OUT="${MANUAL_SLOT#"${MANUAL_SLOT%%[![:space:]]*}"}"
-            SLOT_OUT="${SLOT_OUT%"${SLOT_OUT##*[![:space:]]}"}"
-            echo "手动/外部触发 → 放行（slot=${SLOT_OUT:-manual}，不要求落在窗口内）"
+            # 档位名已在上面去首尾空白
+            echo "手动/外部触发 → 放行（slot=${MANUAL_SLOT:-manual}，不要求落在窗口内）"
             echo "should_run=1" >> "$GITHUB_OUTPUT"
-            echo "slot=${SLOT_OUT:-manual}" >> "$GITHUB_OUTPUT"
-            echo "slot_date=$(slot_date_of "${SLOT_OUT:-manual}")" >> "$GITHUB_OUTPUT"
+            echo "slot=${MANUAL_SLOT:-manual}" >> "$GITHUB_OUTPUT"
+            echo "slot_date=$(slot_date_of "${MANUAL_SLOT:-manual}")" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "未在五档窗口内（当前 $NOW_MIN 分，窗口 5 个），检查是否需要补跑…"
@@ -3325,6 +3348,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SLOT: ${{ needs.gate.outputs.slot }}
           SLOT_DATE: ${{ needs.gate.outputs.slot_date }}
+          RUN_STARTED_AT: ${{ github.run_started_at }}
           SLOT_LIST: ${{ env.HUB_SLOTS }}
           IN_SOURCE: ${{ github.event.inputs.source }}
           IN_LIMIT: ${{ github.event.inputs.limit }}
@@ -3348,10 +3372,22 @@ jobs:
             echo "⏭ slot=${SLOT:-（空）} 不是准点档位 → 不补触发"
             exit 0
           fi
-          # 到点前手动跑的档位（补的是昨天那一档）不补
-          _today=$(TZ=Asia/Shanghai date '+%Y-%m-%d')
-          if [ -n "${SLOT_DATE:-}" ] && [ "$SLOT_DATE" != "$_today" ]; then
-            echo "⏭ slot=$SLOT 属于 $SLOT_DATE（不是今天）→ 不补触发"
+          # 只补本轮闸门认定属于「本轮启动那一天」的档位：到点前手动跑的档位补的是昨天那一档，不补。
+          #   按启动日而不是「今天」比：封盘档的轮次跨过零点才失败时，仍然要补。
+          _start_date=$(TZ=Asia/Shanghai date -d "$RUN_STARTED_AT" '+%Y-%m-%d')
+          if [ -n "${SLOT_DATE:-}" ] && [ "$SLOT_DATE" != "$_start_date" ]; then
+            echo "⏭ slot=$SLOT 属于 $SLOT_DATE（本轮启动于 $_start_date）→ 不补触发"
+            exit 0
+          fi
+          # 非末档过了补跑截止（末档前 WIN 分钟）不再补 —— 与 gate 的自愈补跑同一条规则：
+          #   源站 21:35 换期，之后才起跑的补跑会采到新一期、把台账写成新一期。
+          #   补不上的档位照实留在「今天没跑」里，由封盘档完整采一遍。
+          WIN=29
+          _last=$(echo "$SLOT_LIST" | awk '{print $NF}')
+          _last_min=$(( 10#${_last%%:*} * 60 + 10#${_last##*:} ))
+          _now_min=$(( 10#$(TZ=Asia/Shanghai date +%H) * 60 + 10#$(TZ=Asia/Shanghai date +%M) ))
+          if [ "$SLOT" != "$_last" ] && [ "$_now_min" -ge $((_last_min - WIN)) ]; then
+            echo "⏭ slot=$SLOT 已过补跑截止（末档前 $WIN 分钟；现在 $(TZ=Asia/Shanghai date +%H:%M)）→ 不补触发"
             exit 0
           fi
           PAYLOAD=$(python3 -c '

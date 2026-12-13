@@ -11,7 +11,10 @@ python3）真跑 —— 时间由桩给定，所以断言不依赖跑测试的�
    是昨天。publish 据此记账、keep_state 据此决定回不回写。
 3. 非末档的自愈补跑必须在末档前 WIN 分钟启动：源站 21:35 换期，之后才起跑的补跑
    会把台账推到新一期。
-4. 一轮里有作业失败 → 同一档位以「(补跑)」再触发一次，带原轮输入；补跑自身不连锁。
+4. 一轮里有作业失败 → 同一档位以「(补跑)」再触发一次，带原轮输入；补跑自身不连锁；
+   只补属于本轮启动日的档位（按启动日比，跨零点失败的封盘档仍补）；非末档过了截止不补。
+5. 「在跑」只数未完成的业务 job：父 run 走到补触发时只剩 Watchdog / Job14 没退，不算并发；
+   带「(补跑)」的触发在窗口内也保留原名（防连锁标记不能被闸门改掉）。
 """
 from __future__ import annotations
 
@@ -53,10 +56,12 @@ else:
 
 _CURL_STUB = """\
 #!/bin/sh
-# 测试桩：记下收到的参数；只回答 manifest.json 这一个请求；带 -w 时打印状态码
+# 测试桩：记下收到的参数；只回答 gate 用到的三个请求；带 -w 时打印状态码
 printf '%s\\n' "$@" > "${STUB_CURL_LOG:-/dev/null}"
 case "$*" in
   *contents/manifest.json*) printf '%s' "${STUB_MANIFEST:-}" ;;
+  *status=in_progress*) printf '%s' "${STUB_RUNS:-}" ;;
+  *actions/runs/*/jobs*) printf '%s' "${STUB_JOBS:-}" ;;
 esac
 case "$*" in
   *-w*) printf '%s' "${STUB_HTTP:-204}" ;;
@@ -142,7 +147,9 @@ def _at(hour: int, minute: int, day: int = 13) -> datetime:
 
 
 def _run_gate(tmp_path: Path, slot_input: str, event: str, now: datetime,
-              completed: list[str] | None = None) -> tuple[dict, str]:
+              completed: list[str] | None = None,
+              running: list[tuple[str, str, list[tuple[str, str]]]] | None = None) -> tuple[dict, str]:
+    """running：除自己外在跑的 run，每项是 (run id, created_at, [(job 名, status), ...])。"""
     out = tmp_path / "github_output.txt"
     manifest = ""
     if completed is not None:
@@ -150,12 +157,16 @@ def _run_gate(tmp_path: Path, slot_input: str, event: str, now: datetime,
             "generatedAt": "2026-12-13T13:00:00Z",
             "completedSlots": {"date": now.strftime("%Y-%m-%d"), "slots": completed},
         })
+    env = {**_base_env(tmp_path, now), "GITHUB_OUTPUT": str(out), "STUB_MANIFEST": manifest}
+    if running is not None:
+        env["STUB_RUNS"] = json.dumps({"workflow_runs": [{"id": rid, "created_at": created} for rid, created, _ in running]})
+        env["STUB_JOBS"] = json.dumps({"jobs": [{"name": name, "status": status} for name, status in running[0][2]]})
     # 脚本走 stdin：gate 脚本比 Windows 命令行上限（32767 字符）还长，走参数会被截断
     r = subprocess.run(
         ["bash", "-s"],
         input=_gate_script(slot_input, event),
         capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace",
-        env={**_base_env(tmp_path, now), "GITHUB_OUTPUT": str(out), "STUB_MANIFEST": manifest},
+        env=env,
     )
     assert r.returncode == 0, r.stdout + r.stderr
     return _outputs(out), r.stdout
@@ -243,6 +254,67 @@ def test_gate_emits_a_date_on_every_run_path():
     assert script.count('echo "slot_date=') == 3, "三条放行路径（命中窗口 / 手动 / 自愈补跑）都必须给出版位日"
 
 
+# ------------------------------------------- 5. 「在跑」只数业务 job；补跑标记过闸门不变
+# 准点轮失败后走到 Job14 时，业务 job 全部 completed，没完成的只剩这两个收尾类 job。
+# （接口里失败的 job 是 status=completed + conclusion=failure，闸门只看 status。）
+_FINISHED_PARENT = [
+    ("合并 aocai", "completed"),
+    ("Job13 publish 推数据仓", "completed"),
+    ("Job14 失败后补触发一次", "in_progress"),
+    ("Watchdog 整轮 100 分钟上限", "in_progress"),
+]
+
+
+@pytest.mark.parametrize("minute", [5, 40], ids=["窗口内失败", "窗口外失败"])
+def test_retry_run_is_not_blocked_by_its_finished_parent(tmp_path, minute):
+    """真机 run 49044928422：Job14 补触发的 run 被自己父 run 49043900739 拦下
+    （父 run 只剩 Watchdog 没退，被数成「在跑」），全部 job skipped。"""
+    parent = ("99", "2026-12-13T13:55:05Z", _FINISHED_PARENT)
+    got, log = _run_gate(tmp_path, "21:55(补跑)", "workflow_dispatch", _at(22, minute), running=[parent])
+    assert "未完成业务 job 数 = 0" in log
+    assert got == {"should_run": "1", "slot": "21:55(补跑)", "slot_date": "2026-12-13"}, log
+
+
+@pytest.mark.parametrize("unfinished", [
+    [("分片 dahkg#3", "in_progress")],
+    [("合并 aocai", "in_progress")],
+    [("Job13 publish 推数据仓", "in_progress")],
+    [("JobP 计划", "queued")],
+])
+def test_run_still_on_a_collection_job_is_still_busy(tmp_path, unfinished):
+    other = ("98", "2026-12-13T13:55:05Z", unfinished + _FINISHED_PARENT)
+    got, log = _run_gate(tmp_path, "21:55(补跑)", "workflow_dispatch", _at(22, 5), running=[other])
+    assert "未完成业务 job 数 = 1" in log
+    assert got == {"should_run": "0", "slot": "same-slot-running"}, log
+
+
+def test_run_that_started_later_blocks_an_out_of_window_retry(tmp_path):
+    other = ("98", "2026-12-13T14:30:00Z", [("分片 tuku#0", "in_progress")])
+    got, log = _run_gate(tmp_path, "21:55(补跑)", "workflow_dispatch", _at(22, 40), running=[other])
+    assert got == {"should_run": "0", "slot": "busy"}, log
+
+
+def test_tail_job_prefixes_in_the_gate_match_real_job_names():
+    """gate 按作业名的前缀识别收尾类 job。作业改名而这里没跟上，排除就失效（补跑轮又被父 run 拦下）。"""
+    prefixes = re.search(r'_TAIL_JOBS="([^"]+)"', _gate_script("", "schedule")).group(1).split()
+    names = [str(v.get("name", "")) for v in _doc()["jobs"].values()]
+    assert prefixes
+    for prefix in prefixes:
+        assert sum(n.startswith(prefix + " ") for n in names) == 1, f"{prefix}: 应当恰好对应一个作业"
+
+
+def test_window_hit_keeps_the_rerun_marker(tmp_path):
+    """窗口内闸门原来把 21:55(补跑) 改写成 21:55：补跑轮再失败时它的 Job14 会把自己当准点轮，
+    「一档最多补触发一次」在窗口内就不成立。"""
+    got, log = _run_gate(tmp_path, " 12:00(补跑) ", "workflow_dispatch", _at(12, 10))
+    assert got == {"should_run": "1", "slot": "12:00(补跑)", "slot_date": "2026-12-13"}, log
+
+
+def test_window_hit_still_names_the_slot_for_other_manual_triggers(tmp_path):
+    got, _ = _run_gate(tmp_path, "verify", "workflow_dispatch", _at(12, 10))
+    assert got == {"should_run": "1", "slot": "12:00", "slot_date": "2026-12-13"}
+
+
 # ---------------------------------------------------------------- 4. 失败后补触发一次
 def _retry_script() -> str:
     return _job("retry")["steps"][0]["run"]
@@ -254,7 +326,8 @@ def _run_retry(tmp_path: Path, **overrides) -> tuple[dict | None, str]:
     if log.exists():
         log.unlink()
     env = {**_base_env(tmp_path, _at(21, 0)), "GH_TOKEN": "t",
-           "SLOT": "20:35", "SLOT_DATE": "2026-12-13", "SLOT_LIST": " ".join(_slots())}
+           "SLOT": "20:35", "SLOT_DATE": "2026-12-13", "RUN_STARTED_AT": "2026-12-13T13:00:00Z",
+           "SLOT_LIST": " ".join(_slots())}
     env.update({key: "" for key in _INPUT_ENV})
     env.update(overrides)
     r = subprocess.run(["bash", "-s"], input=_retry_script(), capture_output=True, text=True, timeout=60,
@@ -303,6 +376,34 @@ def test_retry_does_not_chain(tmp_path, overrides):
     payload, log = _run_retry(tmp_path, **overrides)
     assert payload is None, log
     assert "不补触发" in log
+
+
+def test_retry_is_not_dispatched_after_the_cutoff_of_an_earlier_slot(tmp_path):
+    """与 gate 的自愈补跑同一条规则：源站 21:35 换期，非末档过了「末档前 WIN 分钟」不再补。"""
+    payload, log = _run_retry(tmp_path, SLOT="20:35", STUB_NOW_EPOCH=str(int(_at(21, 26).timestamp())))
+    assert payload is None, log
+    assert "已过补跑截止" in log
+    payload, log = _run_retry(tmp_path, SLOT="20:35", STUB_NOW_EPOCH=str(int(_at(21, 25).timestamp())))
+    assert payload and payload["inputs"]["slot"] == "20:35(补跑)", log
+
+
+def test_closing_slot_has_no_cutoff(tmp_path):
+    payload, log = _run_retry(tmp_path, SLOT="21:55", STUB_NOW_EPOCH=str(int(_at(21, 26).timestamp())))
+    assert payload and payload["inputs"]["slot"] == "21:55(补跑)", log
+
+
+def test_closing_slot_that_fails_after_midnight_is_still_redispatched(tmp_path):
+    """按本轮启动日比、不按「今天」比：23:50 起跑的封盘档轮到 00:10 才失败，仍要补。"""
+    payload, log = _run_retry(tmp_path, SLOT="21:55", SLOT_DATE="2026-12-13",
+                              RUN_STARTED_AT="2026-12-13T15:50:00Z",
+                              STUB_NOW_EPOCH=str(int(_at(0, 10, day=14).timestamp())))
+    assert payload and payload["inputs"]["slot"] == "21:55(补跑)", log
+
+
+def test_retry_and_gate_use_the_same_cutoff_window():
+    gate_win = re.search(r"^\s*WIN=(\d+)\s*$", _gate_script("", "schedule"), re.M).group(1)
+    retry_win = re.search(r"^\s*WIN=(\d+)\s*$", _retry_script(), re.M).group(1)
+    assert gate_win == retry_win
 
 
 def test_publish_passes_the_gate_date_to_publish_store():
