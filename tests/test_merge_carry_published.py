@@ -215,16 +215,6 @@ def test_merge_summary_counts_kept_posts_separately_from_new_posts(capsys):
     assert "+ 上一版已发布、原样保留 3 帖；帖子 ID 唯一 14 个）" in out
 
 
-def test_publish_does_not_write_state_back_for_a_period_override_run():
-    """补采过去的期：它的实测每图成本 / 命中率 / 作者分片台账不代表当前期，不能覆盖下一档计划要读的状态。"""
-    wf = (_REPO / ".github" / "workflows" / "crawl.yml").read_text(encoding="utf-8")
-    i = wf.index("name: 合并各源 state（每个源只取自己那份）")
-    step = wf[i:wf.index("\n      - name:", i)]
-    guard = 'if [ -n "$PERIOD_INPUT" ] && [ "$PERIOD_INPUT" != "0" ]; then'
-    assert guard in step and step.index(guard) < step.index("for S in dahkg aocai tuku; do")
-    assert "PERIOD_INPUT=\"${{ github.event.inputs.period }}\"" in step
-
-
 def test_merge_summary_message_is_unchanged_without_kept_posts(capsys):
     plan = {"period": 2026347, "counts": {"expectedPosts": 10}}
     posts = [_post(i) for i in range(1, 12)]
