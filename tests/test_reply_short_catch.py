@@ -196,3 +196,61 @@ def test_full_cache_is_still_reused(monkeypatch):
         f"完整缓存应复用，实际 cached={stats['cached']} fetched={stats['fetched']}"
     )
     assert results["5"] == cached_comments
+
+
+def test_poisoned_empty_cache_is_refetched(monkeypatch):
+    """旧缓存里「commentCount=声明数、comments=空」的毒条目必须重抓，不许复用空列表。
+
+    实测 43189378：四档 comments=1 / commentsAll=0，源站现在能抓到 1 条。
+    旧代码写缓存时 commentCount 记的是声明数（1），comments 是短抓的 []；
+    只加「写入记实际条数」还不够 —— 这条毒缓存仍满足 commentCount==post["comments"]
+    且 updateTime 没变，会被一直复用。所以读取侧也必须校验：缓存条数不得少于声明数。
+    """
+    site = _FakeSite(total=1, first_page=1)
+    _install(monkeypatch, site)
+    post = {"articleId": 6, "comments": 1, "lotteryType": 2, "userId": 100, "updateTime": 777}
+    cache = {
+        "version": scraper.REPLY_CACHE_VERSION,
+        "posts": {
+            "6": {
+                "commentCount": 1,          # 旧代码记的声明数
+                "fetchedAt": "2026-12-14 12:44:37",
+                "comments": [],             # 短抓的空列表
+                "updateTime": 777,
+                "nestedSignature": "",
+            }
+        },
+    }
+
+    results, stats = scraper.fetch_replies(
+        [post], cache, workers=1, delay=0.0, refresh=False, enabled=True, progress_interval=999
+    )
+
+    assert stats["fetched"] == 1, f"毒缓存必须重抓，实际 cached={stats['cached']} fetched={stats['fetched']}"
+    assert len(results["6"]) == 1, f"重抓后应有 1 条，实际 {len(results['6'])}"
+
+
+def test_cache_shorter_than_declared_is_refetched(monkeypatch):
+    """缓存条数 < commentCount（短抓残留）同样要重抓。"""
+    site = _FakeSite(total=9, first_page=10)
+    _install(monkeypatch, site)
+    post = {"articleId": 7, "comments": 9, "lotteryType": 2, "userId": 100, "updateTime": 888}
+    cache = {
+        "version": scraper.REPLY_CACHE_VERSION,
+        "posts": {
+            "7": {
+                "commentCount": 9,
+                "fetchedAt": "2026-12-14 12:44:37",
+                "comments": [_comment_response(7000), _comment_response(7001)],  # 只有 2 条
+                "updateTime": 888,
+                "nestedSignature": "",
+            }
+        },
+    }
+
+    results, stats = scraper.fetch_replies(
+        [post], cache, workers=1, delay=0.0, refresh=False, enabled=True, progress_interval=999
+    )
+
+    assert stats["fetched"] == 1, f"条数不足的缓存必须重抓，实际 cached={stats['cached']}"
+    assert len(results["7"]) == 9
