@@ -2,6 +2,8 @@
 __pycache__/
 cloud/__pycache__/
 work/shards/__pycache__/
+# 本地跑采集/测试时 core 写出的运行时状态（GPU 租约、网络健康记录）
+cloud/.cache/
 
 # sync 的临时缓存
 _sync_cache/

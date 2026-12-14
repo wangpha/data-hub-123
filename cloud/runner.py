@@ -801,6 +801,24 @@ def do_plan(args) -> int:
     else:
         scan = _reconcile.independent_scan(source, display, max_pages=args.max_pages, log=log)
 
+    # ⚠ 2026-12-15 根因修复（漏帖隐患）：独立扫描有页失败时清单是残缺的，
+    #   但原来直接拿它当计划与「plan 后新发」的基线。分片只采计划里的帖 →
+    #   漏掉的整页永远采不到；而合并阶段重扫恢复出这些帖时，
+    #   `reconcile_posts` 按 `plan_ids` 判断「计划里没有 = plan 之后新发」→
+    #   静默归为 newAfterPlan 并放行（`cloud/_reconcile.py` 的 missing 分类）。
+    #   实测今天 18 次计划都没触发，但逻辑漏洞是确凿的：一次源站 502 就会让整页帖
+    #   从本期包里消失且五道防线全绿。
+    #   修法：扫描不完整就判计划失败（非零退出 → Job14 自动补跑），
+    #   绝不把残缺清单下发给分片。只增加失败、不改变正常路径。
+    _scan_errors = int(scan.get("pageErrorCount") or 0)
+    if not scan.get("complete", True) or _scan_errors:
+        _errs = scan.get("pageErrors") or []
+        raise SystemExit(
+            f"[plan] ❌ 独立扫描不完整（{_scan_errors} 页取页失败），拒绝用残缺清单做计划："
+            f"{_errs[:3]}（源站偶发失败，本轮判失败等待补跑）"
+        )
+    log(f"[plan] 独立扫描完整：{scan.get('countUnion', 0)} 帖 / 0 页取页失败")
+
     plan = {
         "source": source,
         "module": MODULE_OF[source],
@@ -4509,6 +4527,101 @@ def _carry_published_posts(merged: list[dict], published: list[dict] | None, sou
     return carried, rescued
 
 
+def _keep_published_replies(merged: list[dict], published: list[dict] | None, log,
+                            work: Path | None = None, ocr_rows: dict | None = None,
+                            source: str = "", period: int = 0) -> int:
+    """同一期只增不减：本轮抓到的回复比上一版少时，用上一版的补回来。
+
+    ⚠ 2026-12-15 根因修复（348 期图库 20:35 档实测：16 帖回复退回 18:00 的旧值）：
+      分片抓评论时首屏可能被源站截断，短抓被当成完整结果写进缓存且 `commentsComplete=True`，
+      合并层的五道防线全都没有拦：防线1 只核对帖子 id 在不在，防线2 只核对图片，
+      防线3 的单调性比的是**全期回复总数**（20:35 新增 153 帖，增长把 16 帖的倒退盖住了），
+      `_check_reply_counts` 算出了缺口但 `passed` 写死 True，`commentsComplete` 无人读取。
+
+      用户口径是「同一期的包只增不减」。帖子级做到了（`_carry_published_posts` 原样保留
+      上一版有、本轮没有的帖），但**评论级**一直空着：帖子还在、回复却变少时没有任何兜底。
+
+      这里补上：逐帖比 `commentsAll` 条数，本轮更少就用上一版的那份（含楼中楼与图片 URL）。
+      补回来的图的 `localPath` 指向上一档的分片目录，本轮产物里没有这些文件，因此：
+        · 传了 work/ocr_rows 时，用 `retry_transient_images`（与 `_carry_published_posts`
+          同一个函数）把缺的图重新下下来并识别，识别行写进 ocr_rows；
+        · 仍取不到的如实保留 `downloadStatus`，交给防线2 分类，不在这里掩盖。
+      不传 work 时只补评论文本（单测与无网环境用），不动图片状态。
+
+    返回补回的帖数。只增加内容，绝不删改本轮任何数据。
+    """
+    if not published:
+        return 0
+    prev_by_id: dict[int, dict] = {}
+    for p in published:
+        try:
+            aid = int(p.get("articleId") or 0)
+        except (TypeError, ValueError):
+            continue
+        if aid:
+            prev_by_id.setdefault(aid, p)
+
+    restored: list[dict] = []
+    restored_posts: list[dict] = []
+    for post in merged:
+        try:
+            aid = int(post.get("articleId") or 0)
+        except (TypeError, ValueError):
+            continue
+        old = prev_by_id.get(aid)
+        if not old:
+            continue
+        now_comments = post.get("commentsAll") or []
+        old_comments = old.get("commentsAll") or []
+        if len(old_comments) <= len(now_comments):
+            continue
+        # 本轮抓到的那份条数更少 → 用上一版的整份（回复正文、楼中楼、图片 URL 一并回来）
+        post["commentsAll"] = old_comments
+        if len(old.get("replies") or []) > len(post.get("replies") or []):
+            post["replies"] = old.get("replies") or []
+        post["commentsComplete"] = old.get("commentsComplete", True)
+        restored_posts.append(post)
+        restored.append({
+            "articleId": aid,
+            "now": len(now_comments),
+            "prev": len(old_comments),
+        })
+
+    if restored and work is not None:
+        # 补回来的图本轮目录里没有：重新下载（只下一次，取不到的交防线2 如实分类）
+        try:
+            from core import scraper as _scraper
+
+            home = Path(work) / "carry_replies" / (source or "src")
+            res = _scraper.retry_transient_images(
+                restored_posts, home, home / ".cache", period, workers=8, delay=0.0
+            )
+            got = int((res or {}).get("rescued") or 0)
+            cache = home / ".cache" / "ocr"
+            if ocr_rows is not None and cache.is_dir():
+                # 主结果排最后写入：同一张图还有按颜色通道重识别的变体缓存（<sha>.red.json 等）
+                for f in sorted(cache.glob("*.json"), key=lambda x: (x.name.count(".") == 1, x.name)):
+                    try:
+                        d = json.loads(f.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    img = str((d or {}).get("image") or "").replace("\\", "/")
+                    if img and "/images/" in img:
+                        ocr_rows[img.split("/images/", 1)[-1]] = d.get("rows") or []
+            log(f"[merge-summary] 补回的回复里缺图 → 重新下载 {int((res or {}).get('urls') or 0)} 张，"
+                f"补回并识别 {got} 张，其余如实交防线2 分类")
+        except Exception as exc:  # noqa: BLE001 - 补下失败不影响「回复文本已补回」这件事
+            log(f"[merge-summary] ⚠ 补回的回复缺图补下失败（回复文本已补回，图片交防线2）："
+                f"{type(exc).__name__}: {exc}")
+
+    if restored:
+        log(f"[merge-summary] ⚠ 回复只增不减：{len(restored)} 帖本轮抓到的评论比上一版少，"
+            f"已用上一版补回（同一期不许减）。样本 {restored[:5]}")
+    else:
+        log("[merge-summary] 回复只增不减：0 帖需要补回")
+    return len(restored)
+
+
 #: 图片有本地文件、但识别没做成的 ocr.status。
 #:   error            重试 3 轮仍抛异常
 #:   not_downloaded   文件落盘了但 OCR 没跑（tuku 批次超时后下载线程回写 localPath）
@@ -5016,6 +5129,9 @@ def do_merge_summary(args) -> int:
     if _published:
         _prev_ids = {int(p.get("articleId") or 0) for p in _published if p.get("articleId")}
     _carried, _carried_rescued = _carry_published_posts(merged, _published, source, period, work, ocr_rows, log)
+    _reply_kept = _keep_published_replies(
+        merged, _published, log, work=work, ocr_rows=ocr_rows, source=source, period=period
+    )
 
     # ---------- ④ 排序（list.json 原始顺序）----------
     merged = _ms.order_posts_by_list(merged, list_order)

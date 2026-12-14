@@ -1392,7 +1392,13 @@ jobs:
         run: |
           PERIOD="${{ steps.period.outputs.period }}"
           mkdir -p "work/meta-cache/$PERIOD" work/ocr-cache/ocr
-          for d in $(find work/out -type d -name .cache 2>/dev/null); do
+          # ⚠ 2026-12-15 根因修复（双 .cache 互相覆盖）：
+          #   铺回阶段预建了两个 .cache（本轮真实产物根 + 历史回采前缀），两边灌的是同一份
+          #   details.json/replies.json；采集模块只更新其中一个，另一个停在上一档的旧版本。
+          #   这里原来 `find work/out -name .cache` 无差别 `cp -f`，于是**旧的那份会盖掉刚写好的**，
+          #   下一档 restore 就拿到更早版本的回复/详情缓存（同一期一天五档，先后不确定）。
+          #   修法：只从本轮真实产物目录收集 —— 排除历史回采目录，那是回采兼容用的副本。
+          for d in $(find work/out -type d -name .cache 2>/dev/null | grep -v '/历史回采/' | grep -v '/49图库/'); do
             [ -d "$d" ] || continue
             cp -f "$d"/*.json "work/meta-cache/$PERIOD/" 2>/dev/null || true
             cp -f "$d"/ocr/*.json work/ocr-cache/ocr/ 2>/dev/null || true
@@ -1689,7 +1695,13 @@ jobs:
         run: |
           PERIOD="${{ steps.period.outputs.period }}"
           mkdir -p "work/meta-cache/$PERIOD" work/ocr-cache/ocr
-          for d in $(find work/out -type d -name .cache 2>/dev/null); do
+          # ⚠ 2026-12-15 根因修复（双 .cache 互相覆盖）：
+          #   铺回阶段预建了两个 .cache（本轮真实产物根 + 历史回采前缀），两边灌的是同一份
+          #   details.json/replies.json；采集模块只更新其中一个，另一个停在上一档的旧版本。
+          #   这里原来 `find work/out -name .cache` 无差别 `cp -f`，于是**旧的那份会盖掉刚写好的**，
+          #   下一档 restore 就拿到更早版本的回复/详情缓存（同一期一天五档，先后不确定）。
+          #   修法：只从本轮真实产物目录收集 —— 排除历史回采目录，那是回采兼容用的副本。
+          for d in $(find work/out -type d -name .cache 2>/dev/null | grep -v '/历史回采/' | grep -v '/49图库/'); do
             [ -d "$d" ] || continue
             cp -f "$d"/*.json "work/meta-cache/$PERIOD/" 2>/dev/null || true
             cp -f "$d"/ocr/*.json work/ocr-cache/ocr/ 2>/dev/null || true
@@ -2033,7 +2045,13 @@ jobs:
         run: |
           PERIOD="${{ steps.period.outputs.period }}"
           mkdir -p "work/meta-cache/$PERIOD" work/ocr-cache/ocr
-          for d in $(find work/out -type d -name .cache 2>/dev/null); do
+          # ⚠ 2026-12-15 根因修复（双 .cache 互相覆盖）：
+          #   铺回阶段预建了两个 .cache（本轮真实产物根 + 历史回采前缀），两边灌的是同一份
+          #   details.json/replies.json；采集模块只更新其中一个，另一个停在上一档的旧版本。
+          #   这里原来 `find work/out -name .cache` 无差别 `cp -f`，于是**旧的那份会盖掉刚写好的**，
+          #   下一档 restore 就拿到更早版本的回复/详情缓存（同一期一天五档，先后不确定）。
+          #   修法：只从本轮真实产物目录收集 —— 排除历史回采目录，那是回采兼容用的副本。
+          for d in $(find work/out -type d -name .cache 2>/dev/null | grep -v '/历史回采/' | grep -v '/49图库/'); do
             [ -d "$d" ] || continue
             cp -f "$d"/*.json "work/meta-cache/$PERIOD/" 2>/dev/null || true
             cp -f "$d"/ocr/*.json work/ocr-cache/ocr/ 2>/dev/null || true
