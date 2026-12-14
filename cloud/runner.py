@@ -2,7 +2,7 @@
 
 四种模式（文档阶段 1.1）：
 
-    python -m cloud.runner --cleanup                      # Job 0：图片 2 天 + 产物 30 期轮转
+    python -m cloud.runner --cleanup                      # Job 0：图片 2 天 + 产物 27 期轮转
     python -m cloud.runner --plan    --source dahkg       # Job 1：期号四重校验 + 独立扫描
     python -m cloud.runner --shard 3 --shards 10 --source dahkg   # Job 2~11：分片预热缓存
     python -m cloud.runner --merge   --source dahkg       # Job 12：合并分片后跑完整产物
@@ -238,7 +238,7 @@ def do_cleanup(args) -> int:
     )
 
     if args.skip_periods:
-        log("[cleanup] --skip-periods：跳过产物 30 期轮转（由 publish job 统一处理）")
+        log("[cleanup] --skip-periods：跳过产物 27 期轮转（由 publish job 统一处理）")
         rot_stats = {"skipped": True}
     else:
         store_root = Path(args.store or work / "store")
@@ -6791,7 +6791,7 @@ def do_selftest(args) -> int:
         assert all(not n.startswith("d2_") for n in left), f"2 天前的图片未清干净：{left}"
         return f"保留 {stats['kept']} / 删除 {stats['deleted']}，剩 {left}"
 
-    # 1.8 产物轮转：造 32 期，剩 30 期
+    # 1.8 产物轮转：造 32 期，剩 27 期（与线上 --keep-periods 27 同口径）
     def case_rotate():
         import shutil
 
@@ -6799,9 +6799,9 @@ def do_selftest(args) -> int:
         shutil.rmtree(root.parent, ignore_errors=True)
         for i in range(289, 321):
             (root / f"澳门_2026_{i}期").mkdir(parents=True, exist_ok=True)
-        stats = _cleanup.rotate_periods(root.parent, keep=30)
+        stats = _cleanup.rotate_periods(root.parent, keep=27)
         left = sorted(p.name for p in root.iterdir())
-        assert len(left) == 30, f"应剩 30 期，实际 {len(left)}"
+        assert len(left) == 27, f"应剩 27 期，实际 {len(left)}"
         assert "澳门_2026_289期" not in left, "最旧一期未被删除"
         assert "澳门_2026_320期" in left, "最新一期被误删"
         return f"剩 {len(left)} 期，删 {stats['removedCount']} 期，首期={left[0]}"
@@ -6927,7 +6927,10 @@ def parse_args(argv=None):
     parser.add_argument("--no-ocr", action="store_true")
     parser.add_argument("--no-replies", action="store_true")
     parser.add_argument("--keep-days", type=int, default=2)
-    parser.add_argument("--keep-periods", type=int, default=30)
+    # 产物保留期数默认 27（与 crawl.yml 的 --keep-periods 27 同口径）。
+    # 2026-12-15：30 → 27。单期三源包从 61.6 MiB 涨到 114.3 MiB，git 历史日增约
+    # 0.57 GiB，30 期没到就先撞 GitHub 10 GB；只缩短保留窗口，不动任何流程逻辑。
+    parser.add_argument("--keep-periods", type=int, default=27)
     parser.add_argument("--skip-periods", action="store_true", help="cleanup 只清图片，不轮转产物")
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)

@@ -864,7 +864,14 @@ jobs:
           PY
           cat "$GITHUB_OUTPUT"
 
-  # ---------------- Job 0：清理（图片 2 天轮转 + 产物 30 期轮转）----------------
+  # ---------------- Job 0：清理（图片 2 天轮转 + 产物 27 期轮转）----------------
+  # ⚠ 2026-12-15：产物保留期数 30 → 27。
+  #   原因：数据仓 git 历史按「每档重写当期 3 个包」累积，单期三源合计从 61.6 MiB
+  #   涨到 114.3 MiB，历史日增约 0.57 GiB，30 期没到就先撞 GitHub 10 GB。
+  #   27 期只影响保留窗口长度（320~348 现在 29 期 → 会删 320、321 两期），
+  #   不动发布、合并、防线、桌面同步任何逻辑：
+  #     · publish 只写当期、读 HEAD 树，与期数无关；
+  #     · 桌面 cloud_sync 只补「远端有、本地缺」，远端少几期不会删本地、不会报错。
   cleanup:
     name: "Job0 cleanup 轮转"
     needs: plan
@@ -885,11 +892,11 @@ jobs:
           repository: wangpha/data-hub-123-store
           token: ${{ secrets.HUB_DATA_TOKEN }}
           path: repo/work/store
-      - name: 清理轮转（图片 2 天 / 产物 30 期）
+      - name: 清理轮转（图片 2 天 / 产物 27 期）
         working-directory: repo
         run: |
           set -o pipefail
-          python -m cloud.runner --cleanup --work work --store work/store --keep-days 2 --keep-periods 30 2>&1 | tee work/cleanup.log
+          python -m cloud.runner --cleanup --work work --store work/store --keep-days 2 --keep-periods 27 2>&1 | tee work/cleanup.log
       - name: 提交轮转结果
         working-directory: repo/work/store
         run: |
@@ -897,7 +904,7 @@ jobs:
           git config user.email "datahub-bot@users.noreply.github.com"
           git add -A
           if git diff --cached --quiet; then echo "无变化"; else
-            git commit -m "cleanup: 图片2天/产物30期轮转 $(date -u +%Y-%m-%dT%H:%M:%SZ)"; git push; fi
+            git commit -m "cleanup: 图片2天/产物27期轮转 $(date -u +%Y-%m-%dT%H:%M:%SZ)"; git push; fi
       - name: 保存清理日志
         if: always()
         uses: actions/upload-artifact@v4
