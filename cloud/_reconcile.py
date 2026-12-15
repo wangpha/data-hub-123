@@ -1066,7 +1066,12 @@ def _classify_probe_error(exc: BaseException) -> str:
     其余（空 body、超时、连接错误、5xx）一律 unknown → 记"待复核"，**不判失败**（不冤枉数据）。
     """
     text = f"{type(exc).__name__}: {exc}"
-    absent_markers = ("404", "410", "不存在", "没有找到")
+    absent_markers = (
+        "404", "410", "不存在", "没有找到",
+        # 2026-12-15：aocai 已删帖的 /getbbsreply 返回纯文本「-未找到该帖子。可能已被删除」，
+        # forum.post_form 原来把 json.loads 失败压成 "Expecting value"，这句正文丢了。
+        "未找到该帖子", "该帖子已被删除", "帖子已被删除",
+    )
     return "absent" if any(m in text for m in absent_markers) else "unknown"
 
 
@@ -1099,7 +1104,9 @@ def probe_details(
     unknown: set[int] = set()
 
     def record(aid: int, ok: bool, period: int = 0, kind: str = "", created: float = 0.0) -> None:
-        exists[aid] = ok
+        # unknown = 无法确认，不是「源站明确没有」→ 不写 exists（调用方按 unknown 判）
+        if kind != "unknown":
+            exists[aid] = ok
         if ok and period:
             periods[aid] = period
         if created and created > 0:
@@ -1194,7 +1201,6 @@ def probe_details(
         say(f"[求证] {source} 暂无详情求证实现（只靠快照分类）")
         for aid in ids:
             unknown.add(aid)
-            exists[aid] = False
 
     alive = sum(1 for v in exists.values() if v)
     say(

@@ -4965,10 +4965,25 @@ def do_merge_summary(args) -> int:
                 _pr = _reconcile.probe_details(
                     source, sorted(_probe_ids), log=log, target_period=period,
                 )
+                # ⚠ 2026-12-15 根因修复（12:00 档 run 49459504144 实测）：
+                #   probe_details 对「无法确认（unknown）」也写 exists[aid]=False，
+                #   这里原来只看 exists → 把求证失败（接口异常/超时）当成了「源站已删」，
+                #   直接从 missing 移除并放行；若那帖其实还在源站，就是静默漏帖。
+                #   只有明确 absent（不在 unknown 且 exists 为 False）才算已删；
+                #   unknown 留在 missing 里，照旧判失败等下一轮重采。
+                _unk = set(_pr.get("unknown") or ())
                 _gone = set()
                 for _aid in _probe_ids:
+                    if _aid in _unk:
+                        continue
                     if not (_pr.get("exists") or {}).get(_aid, True):
                         _gone.add(int(_aid))
+                if _unk:
+                    log(
+                        f"[merge-summary] ⚠ 缺失的 {len(missing)} 帖中有 {len(_unk)} 帖"
+                        f"**无法确认**（求证失败/接口异常，不按源站已删处理，继续判失败）："
+                        f"{sorted(_unk)[:10]}"
+                    )
                 # ⚠ 2026-11-27 根因修复（run 45996392328 实测：aocai 20:10 档失败）：
                 #
                 #   这里已经正确判定出「缺失的 3 帖中有 3 帖源站已删/隐藏」，
@@ -6536,9 +6551,14 @@ def do_run(args, mode: str = "run") -> int:
         # 帖子集合变少：先逐帖向源站求证，区分「源站删帖」与「我们真丢了」
         lost_int = [int(x) for x in monotonic["lostPosts"]]
         pr = _reconcile.probe_details(source, lost_int, log=log, target_period=period)
-        still_alive = [a for a in lost_int if (pr.get("exists") or {}).get(a)]
+        # unknown = 无法确认，不能当成「已从源站消失」放行（2026-12-15）
+        _pr_unknown = set(pr.get("unknown") or ())
+        still_alive = [
+            a for a in lost_int
+            if (pr.get("exists") or {}).get(a) or a in _pr_unknown
+        ]
         if still_alive:
-            log(f"[防线3] 单调性：丢失 {len(lost_int)} 帖中 {len(still_alive)} 帖源站仍存在 → 真丢失 {still_alive[:10]}（不通过）")
+            log(f"[防线3] 单调性：丢失 {len(lost_int)} 帖中 {len(still_alive)} 帖源站仍存在或无法确认 → 真丢失 {still_alive[:10]}（不通过）")
         else:
             log(f"[防线3] 单调性：丢失 {len(lost_int)} 帖经详情求证**全部已从源站消失** → 记作源站删帖，不判失败")
             monotonic["passed"] = True
