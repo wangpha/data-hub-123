@@ -145,3 +145,47 @@ def test_forum_post_form_keeps_response_text_on_non_json(monkeypatch):
     msg = str(ei.value)
     assert "未找到该帖子" in msg, f"响应正文必须带进异常：{msg}"
     assert _reconcile._classify_probe_error(ei.value) == "absent"
+
+
+# ---------------------------------------------------------------- reconcile_posts 口径
+def test_missing_post_confirmed_absent_is_disappeared_not_missing():
+    """产物缺的帖，详情求证明确已删（exists False 且不在 unknown）→ 源站删帖，不算漏帖。"""
+    scan = {"unionIds": [1, 2, 3], "period": 349}
+    posts = [{"articleId": 1}, {"articleId": 2}]
+    probe = {"exists": {3: False}, "unknown": set(), "periods": {}}
+    res = _reconcile.reconcile_posts(posts, scan, probe=probe, plan_ids={1, 2, 3})
+    assert res["missingCount"] == 0
+    assert res["disappearedCount"] == 1 and res["disappeared"] == [3]
+    assert res["passed"] is True
+
+
+def test_missing_post_probe_unknown_still_fails():
+    """产物缺的帖求证无法确认（unknown）→ 仍算漏帖判失败。"""
+    scan = {"unionIds": [1, 2, 3], "period": 349}
+    posts = [{"articleId": 1}, {"articleId": 2}]
+    probe = {"exists": {}, "unknown": {3}, "periods": {}}
+    res = _reconcile.reconcile_posts(posts, scan, probe=probe, plan_ids={1, 2, 3})
+    assert res["missingCount"] == 1 and res["missing"] == [3]
+    assert res["passed"] is False
+
+
+def test_first_slot_deleted_planned_post_is_disappeared_not_phantom():
+    """首档没有上一版包：采集期间被源站删的帖（plan 里的、产物有、扫描没有、求证已删）
+    算源站删帖，不算幽灵。"""
+    scan = {"unionIds": [1, 2], "period": 349}
+    posts = [{"articleId": 1}, {"articleId": 2}, {"articleId": 3}]
+    probe = {"exists": {3: False}, "unknown": set(), "periods": {}}
+    res = _reconcile.reconcile_posts(posts, scan, probe=probe, plan_ids={1, 2, 3})
+    assert res["phantomCount"] == 0, f"plan 里的帖被源站删不该判幽灵：{res}"
+    assert res["disappeared"] == [3]
+    assert res["passed"] is True
+
+
+def test_candidate_deleted_not_in_plan_is_still_phantom():
+    """产物有、不在 plan、不在上一版、求证已删 → 仍是幽灵，判失败。"""
+    scan = {"unionIds": [1], "period": 349}
+    posts = [{"articleId": 1}, {"articleId": 99}]
+    probe = {"exists": {99: False}, "unknown": set(), "periods": {}}
+    res = _reconcile.reconcile_posts(posts, scan, probe=probe, plan_ids={1})
+    assert res["phantomCount"] == 1 and res["phantom"] == [99]
+    assert res["passed"] is False

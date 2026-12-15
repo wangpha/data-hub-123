@@ -1483,6 +1483,10 @@ def reconcile_posts(
     index_lag: list[int] = []
     new_after_plan: list[int] = []
     _plan = {int(x) for x in (plan_ids or set())}
+    probe_exists = (probe or {}).get("exists") or {}
+    probe_periods = (probe or {}).get("periods") or {}
+    probe_unknown = set((probe or {}).get("unknown") or ())
+    disappeared_by_probe: list[int] = []
     for aid in missing_all:
         # 2026-11-23：先在 plan 基线里找。plan 里没有 = plan 之后新发布，不是漏抓
         if _plan and aid not in _plan:
@@ -1493,14 +1497,17 @@ def reconcile_posts(
             if abs(float(collect_started) - float(created)) <= index_grace and created <= collect_started + index_grace:
                 index_lag.append(aid)
                 continue
+        # 2026-12-15：详情求证**明确说源站没有这帖**（exists False 且不在 unknown）
+        # → 源站删帖，不算漏帖（与 merge 数量断言段 probe_details 后移除 missing 的口径一致）。
+        # unknown（无法确认）仍留在 missing，照旧判失败。
+        if aid in probe_exists and not probe_exists[aid] and aid not in probe_unknown:
+            disappeared_by_probe.append(aid)
+            continue
         missing.append(aid)
     extra_all = got - want - late
-    probe_exists = (probe or {}).get("exists") or {}
-    probe_periods = (probe or {}).get("periods") or {}
-    probe_unknown = set((probe or {}).get("unknown") or ())
 
     scan_gap: list[int] = []
-    disappeared: list[int] = []
+    disappeared: list[int] = sorted(disappeared_by_probe)
     phantom: list[int] = []
     unverified: list[int] = []
     probe_available = bool(probe_exists)
@@ -1522,8 +1529,9 @@ def reconcile_posts(
                     # 源站有这帖，但期号不是本期 → 内容归属错了，必须失败
                     phantom.append(aid)
                 continue
-            # 源站已无此帖
-            if aid in prev:
+            # 源站已无此帖：上轮发布过、或本轮 plan 里分配过（采集期间被源站删）都算源站删帖；
+            # 两者都不是才是幽灵（plan_ids 缺省时退化为只看 previous_ids）
+            if aid in prev or aid in _plan:
                 disappeared.append(aid)
             else:
                 phantom.append(aid)
