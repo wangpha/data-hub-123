@@ -5123,6 +5123,12 @@ def do_merge_summary(args) -> int:
             #   这些帖下一档本来就会处理。所以直接判不通过，原因回分片侧去查。
             raise SystemExit(41)
 
+    # 记录分片在 plan 之后从源站实时新采到的帖（传给防线1，避免刚采到又在合并前被源站删的新帖误判幽灵）
+    _shard_new_ids: set[int] = (
+        {int(_p.get("articleId") or 0) for _p in merged if _p.get("articleId")} - planned_set
+        if planned_set else set()
+    )
+
     # ---------- ③b 上一版已发布的帖不许少 ----------
     # ⚠ 2026-12-14 根因修复：同一期一天发五次，每次都是重采整期再发布，后一档的包直接覆盖前一档的。
     #   源站在两档之间删帖后，后一档的包就比前一档少帖 —— 已经采到并发布过的内容从数据仓里消失。
@@ -5699,6 +5705,7 @@ def do_merge_summary(args) -> int:
             target_period=period,
             collect_started=None,
             plan_ids=_plan_ids or None,
+            live_new_ids=_shard_new_ids or None,
         )
         log(
             f"[防线1] 帖子对账：采集前已存在 {_post_check['expected']} 帖 / 产物 "
@@ -5718,6 +5725,10 @@ def do_merge_summary(args) -> int:
             log(f"[防线1] 漏帖样本（前 20）：{_post_check['missing'][:20]}")
         if _post_check.get("scanGap"):
             log(f"[防线1] 扫描盲区样本（前 20）：{_post_check['scanGap'][:20]}")
+        if _post_check.get("disappeared"):
+            log(f"[防线1] 源站已删样本（前 20）：{_post_check['disappeared'][:20]}")
+        if _post_check.get("phantom"):
+            log(f"[防线1] 幽灵帖样本（前 20）：{_post_check['phantom'][:20]}")
         if not _scan_complete or _post_check.get("passed") is False:
             passed = False
     except Exception as _exc:  # noqa: BLE001 - 对账炸了不能静默通过

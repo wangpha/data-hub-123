@@ -182,10 +182,85 @@ def test_first_slot_deleted_planned_post_is_disappeared_not_phantom():
 
 
 def test_candidate_deleted_not_in_plan_is_still_phantom():
-    """产物有、不在 plan、不在上一版、求证已删 → 仍是幽灵，判失败。"""
+    """产物有、不在 plan、不在上一版、也不在分片实时新帖、求证已删 → 仍是幽灵，判失败。"""
     scan = {"unionIds": [1], "period": 349}
     posts = [{"articleId": 1}, {"articleId": 99}]
     probe = {"exists": {99: False}, "unknown": set(), "periods": {}}
     res = _reconcile.reconcile_posts(posts, scan, probe=probe, plan_ids={1})
     assert res["phantomCount"] == 1 and res["phantom"] == [99]
     assert res["passed"] is False
+
+
+def test_shard_live_new_post_deleted_mid_slot_is_disappeared_not_phantom():
+    """复现 2026-12-16 20:35 档 3262802：plan 后分片实时新采到的帖，在合并前被源站删除
+    → 必须归为源站已删（disappeared），不得判幽灵（phantom）。"""
+    scan = {"unionIds": [3262786, 3262787], "period": 350}
+    posts = [{"articleId": 3262787}, {"articleId": 3262802}]
+    probe = {
+        "exists": {3262786: False, 3262802: False},
+        "unknown": set(),
+        "periods": {},
+    }
+    res = _reconcile.reconcile_posts(
+        posts,
+        scan,
+        previous_ids={3262787},
+        probe=probe,
+        target_period=350,
+        plan_ids={3262786, 3262787},
+        live_new_ids={3262802},
+    )
+    assert res["phantomCount"] == 0, f"分片实时新帖采集后被源站删不该判幽灵：{res}"
+    assert res["missingCount"] == 0
+    assert res["disappeared"] == [3262786, 3262802]
+    assert res["passed"] is True
+
+
+def test_shard_live_new_post_wrong_period_still_phantom():
+    """即使列在 live_new_ids 里，源站仍在但期号不对的帖仍必须判幽灵并失败。"""
+    scan = {"unionIds": [1], "period": 350}
+    posts = [{"articleId": 1}, {"articleId": 88}]
+    probe = {"exists": {88: True}, "unknown": set(), "periods": {88: 349}}
+    res = _reconcile.reconcile_posts(
+        posts,
+        scan,
+        probe=probe,
+        target_period=350,
+        plan_ids={1},
+        live_new_ids={88},
+    )
+    assert res["phantomCount"] == 1 and res["phantom"] == [88]
+    assert res["passed"] is False
+
+
+def test_shard_live_new_post_probe_unknown_stays_unverified():
+    """live_new_ids 里的帖求证无法确认（unknown）→ 记待复核，不静默当已删。"""
+    scan = {"unionIds": [1], "period": 350}
+    posts = [{"articleId": 1}, {"articleId": 89}]
+    probe = {"exists": {}, "unknown": {89}, "periods": {}}
+    res = _reconcile.reconcile_posts(
+        posts,
+        scan,
+        probe=probe,
+        target_period=350,
+        plan_ids={1},
+        live_new_ids={89},
+    )
+    assert res["disappearedCount"] == 0
+    assert res["phantomCount"] == 0
+    assert res["unverified"] == [89]
+
+
+def test_merge_summary_wires_live_new_ids_into_reconcile_posts():
+    """do_merge_summary 必须在 carry 前计算分片实时新帖并传给防线1，且日志打印样本。"""
+    src = Path(runner.__file__).read_text(encoding="utf-8")
+    body = src[src.index("\ndef do_merge_summary("):src.index("\ndef do_run(")]
+    calc = body.index("_shard_new_ids: set[int] = (")
+    carry = body.index("_carry_published_posts(merged, _published")
+    assert body.index("raise SystemExit(41)") < calc < carry
+    i = body.index("_reconcile.reconcile_posts(")
+    call = body[i:body.index(")\n", i)]
+    assert "live_new_ids=_shard_new_ids or None" in call
+    assert 'if _post_check.get("disappeared"):' in body
+    assert 'if _post_check.get("phantom"):' in body
+

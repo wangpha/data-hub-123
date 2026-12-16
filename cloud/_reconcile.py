@@ -1447,6 +1447,7 @@ def reconcile_posts(
     collect_started: float | None = None,
     index_grace: float = 300.0,
     plan_ids: set[int] | None = None,
+    live_new_ids: set[int] | None = None,
 ) -> dict:
     """帖子数对账。
 
@@ -1483,6 +1484,7 @@ def reconcile_posts(
     index_lag: list[int] = []
     new_after_plan: list[int] = []
     _plan = {int(x) for x in (plan_ids or set())}
+    _live_new = {int(x) for x in (live_new_ids or set())}
     probe_exists = (probe or {}).get("exists") or {}
     probe_periods = (probe or {}).get("periods") or {}
     probe_unknown = set((probe or {}).get("unknown") or ())
@@ -1529,9 +1531,9 @@ def reconcile_posts(
                     # 源站有这帖，但期号不是本期 → 内容归属错了，必须失败
                     phantom.append(aid)
                 continue
-            # 源站已无此帖：上轮发布过、或本轮 plan 里分配过（采集期间被源站删）都算源站删帖；
-            # 两者都不是才是幽灵（plan_ids 缺省时退化为只看 previous_ids）
-            if aid in prev or aid in _plan:
+            # 源站已无此帖：上轮发布过、本轮 plan 里分配过、或分片在 plan 后实时新采到
+            # （采集期间被源站删）都算源站删帖；三者都不是才是幽灵
+            if aid in prev or aid in _plan or aid in _live_new:
                 disappeared.append(aid)
             else:
                 phantom.append(aid)
