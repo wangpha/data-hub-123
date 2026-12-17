@@ -264,3 +264,81 @@ def test_merge_summary_wires_live_new_ids_into_reconcile_posts():
     assert 'if _post_check.get("disappeared"):' in body
     assert 'if _post_check.get("phantom"):' in body
 
+
+# ---------------------------------------------------------------- 分片漏帖补齐：源站已删 vs 暂不可用
+def test_shard_fetch_missing_row_deleted_is_absent(monkeypatch):
+    """源站明确返回已删帖文本 → _fetch_missing_row 返回 (None, True)，不再当瞬时故障重试。"""
+    forum_mod = _forum_mod()
+
+    def gone(*_a, **_k):
+        raise RuntimeError(_DELETED_MSG)
+
+    monkeypatch.setattr(forum_mod, "fetch_thread_detail", gone)
+    row, absent = runner._fetch_missing_row("aocai", 3264155, 351)
+    assert row is None and absent is True
+
+
+def test_shard_fetch_missing_row_empty_body_is_not_absent(monkeypatch):
+    """接口空 body（unknown）→ (None, False)，仍走重试与 unfinished，不得放行。"""
+    forum_mod = _forum_mod()
+
+    def empty(*_a, **_k):
+        raise RuntimeError(_EMPTY_MSG)
+
+    monkeypatch.setattr(forum_mod, "fetch_thread_detail", empty)
+    row, absent = runner._fetch_missing_row("aocai", 3264155, 351)
+    assert row is None and absent is False
+
+
+def test_fill_missing_items_source_deleted_not_unfinished(monkeypatch):
+    """复现 2026-12-17 20:35 档 aocai#2：plan 里 2 帖在分片扫列表前被源站删
+    → 按源站删帖处理，不重试、不写 unfinished（failed 为空）。"""
+    calls: dict[int, int] = {}
+
+    def fake_fetch(source, aid, period):
+        calls[aid] = calls.get(aid, 0) + 1
+        return None, aid in (3264155, 3264178)
+
+    monkeypatch.setattr(runner, "_fetch_missing_row", fake_fetch)
+    monkeypatch.setattr(runner.time, "sleep", lambda *_a, **_k: None)
+    picked = [{"articleId": 1}]
+    logs: list[str] = []
+    out, failed = runner._fill_missing_items(
+        "aocai", picked, {1, 3264155, 3264178}, 351, logs.append
+    )
+    assert failed == [], f"源站已删帖不得列入 unfinished：{failed}"
+    assert [x["articleId"] for x in out] == [1]
+    assert calls == {3264155: 1, 3264178: 1}, f"已删帖不该重试：{calls}"
+    assert any("源站已删/不存在 2 帖（按源站删帖处理，不计未完成）" in line for line in logs)
+
+
+def test_fill_missing_items_transient_error_retries_then_unfinished(monkeypatch):
+    """接口异常（非已删）仍重试 3 次，仍失败如实进 failed（写 unfinished 判不通过）。"""
+    calls: dict[int, int] = {}
+
+    def fake_fetch(source, aid, period):
+        calls[aid] = calls.get(aid, 0) + 1
+        return None, False
+
+    monkeypatch.setattr(runner, "_fetch_missing_row", fake_fetch)
+    monkeypatch.setattr(runner.time, "sleep", lambda *_a, **_k: None)
+    logs: list[str] = []
+    out, failed = runner._fill_missing_items(
+        "aocai", [{"articleId": 1}], {1, 99}, 351, logs.append
+    )
+    assert failed == [99], f"源站持续不可用必须如实报未完成：{failed}"
+    assert [x["articleId"] for x in out] == [1]
+    assert calls[99] == 3, f"瞬时故障应重试 3 次：{calls}"
+    assert any("连续 3 次失败" in line for line in logs)
+
+
+def test_merge_count_check_compares_sets_not_just_length():
+    """数量相等但集合不同（2 帖已删 + 2 帖新发抵消）时也必须进入求证/分类流程。"""
+    src = Path(runner.__file__).read_text(encoding="utf-8")
+    body = src[src.index("\ndef do_merge_summary("):src.index("\ndef do_run(")]
+    i = body.index("_got_ids_now: set[int] = set()")
+    cond = body[i:i + 800]
+    assert "len(merged) != target or (planned_set and _got_ids_now != planned_set)" in cond, (
+        "计数断言只比帖子数会漏掉集合差异，导致已删帖无法从 _gone_deleted_ids 剔除"
+    )
+

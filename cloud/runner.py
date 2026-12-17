@@ -2403,17 +2403,20 @@ def _row_tuku(raw: dict, period: int) -> dict:
     return row
 
 
-def _fetch_missing_row(source: str, aid: int, period: int) -> dict | None:
+def _fetch_missing_row(source: str, aid: int, period: int) -> tuple[dict | None, bool]:
     """按 id 抓详情，构造一条与 `_patch_shard` 的 items 同形状的列表行。
 
-    失败（网络/404/解析）返回 None —— 调用方会把该 id 写进 unfinished 交 merge 再试。
+    返回 `(row, absent)`：
+      · row 非空 → 补齐成功
+      · row 为 None 且 absent=True → 源站明确说这帖不存在/已删除（按源站删帖处理，不重试、不算未完成）
+      · row 为 None 且 absent=False → 网络/接口类失败（调用方有限次重试，仍失败才算未完成）
     """
     try:
         if source == "dahkg":
             from core import dahkg
 
             raw = dahkg.fetch_detail(int(aid)) or {}
-            return _row_dahkg(raw, period) if raw else None
+            return (_row_dahkg(raw, period) if raw else None), False
 
         if source == "aocai":
             from core import forum as _fm
@@ -2422,7 +2425,7 @@ def _fetch_missing_row(source: str, aid: int, period: int) -> dict | None:
                 int(aid), 0, include_replies=True, delay=0.0, max_pages=50
             ) or {}
             tiezi = detail.get("tiezi") or {}
-            return _row_aocai(tiezi, period) if tiezi else None
+            return (_row_aocai(tiezi, period) if tiezi else None), False
 
         from core import scraper as _sm
 
@@ -2431,14 +2434,21 @@ def _fetch_missing_row(source: str, aid: int, period: int) -> dict | None:
             if isinstance(raw.get(wrapper), dict):
                 raw = raw[wrapper]
                 break
-        return _row_tuku(raw, period) if raw else None
+        return (_row_tuku(raw, period) if raw else None), False
     except Exception as exc:  # noqa: BLE001 - 单帖补齐失败不该拖垮分片
-        log_line = f"[shard] ⚠ 补齐 {source}#{aid} 失败：{type(exc).__name__}: {exc}"
+        from . import _reconcile as _rec_miss
+
+        absent = _rec_miss._classify_probe_error(exc) == "absent"
+        log_line = (
+            f"[shard] 📌 补齐 {source}#{aid} 源站明确无此帖（不存在/已删除）：{type(exc).__name__}: {exc}"
+            if absent else
+            f"[shard] ⚠ 补齐 {source}#{aid} 失败：{type(exc).__name__}: {exc}"
+        )
         try:
             print(log_line, flush=True)
         except Exception:  # noqa: BLE001
             pass
-        return None
+        return None, absent
 
 
 def _fill_missing_items(source: str, picked: list[dict], planned_ids, period: int, log) -> tuple[list[dict], list[int]]:
@@ -2507,6 +2517,7 @@ def _fill_missing_items(source: str, picked: list[dict], planned_ids, period: in
 
     fixed = 0
     failed: list[int] = []
+    deleted: list[int] = []
     _fix_t0 = time.time()
     _skipped_by_time: list[int] = []
     for _idx, aid in enumerate(todo):
@@ -2519,19 +2530,22 @@ def _fill_missing_items(source: str, picked: list[dict], planned_ids, period: in
             )
             break
         row = None
+        absent = False
         for _try in range(_REFILL_TRIES):
-            row = _fetch_missing_row(source, aid, period)
-            if row:
+            row, absent = _fetch_missing_row(source, aid, period)
+            if row or absent:
                 break
             if _try < _REFILL_TRIES - 1:
                 _wait = _REFILL_BACKOFF[min(_try, len(_REFILL_BACKOFF) - 1)]
                 log(f"[shard] 补抓 {source}#{aid} 第 {_try + 1} 次失败，{_wait:.0f}s 后重试（源站瞬时故障）")
                 time.sleep(_wait)
-        if not row:
+        if not row and not absent:
             log(f"[shard] ⚠ 补抓 {source}#{aid} 连续 {_REFILL_TRIES} 次失败（源站持续不可用）")
         if row:
             picked.append(row)
             fixed += 1
+        elif absent:
+            deleted.append(aid)
         else:
             failed.append(aid)
     # 时间预算用尽而跳过的，也算「未补上」（如实上报，不静默）
@@ -2539,6 +2553,8 @@ def _fill_missing_items(source: str, picked: list[dict], planned_ids, period: in
         failed += _skipped_by_time
     log(
         f"[shard] ✅ 已补齐 {fixed}/{len(todo)} 帖"
+        + (f"；源站已删/不存在 {len(deleted)} 帖（按源站删帖处理，不计未完成）："
+           f"{deleted[:8]}" if deleted else "")
         + (f"；未补上 {len(failed)} 帖（含时间预算跳过 {len(_skipped_by_time)} 帖）："
            f"{failed[:8]}" if failed else "")
     )
@@ -4847,7 +4863,18 @@ def do_merge_summary(args) -> int:
     #     · 有缺失（planned_set - got_ids 非空）        → 真缺帖，失败
     #     · 只多不少（got_ids ⊇ planned_set 且有新增）  → 合法增量，通过并如实记录
     #     · 少且多（两组都非空）                        → 异常，失败
-    if target and len(merged) != target:
+    _got_ids_now: set[int] = set()
+    for _p0 in merged:
+        try:
+            _a0 = int(_p0.get("articleId") or 0)
+        except (TypeError, ValueError):
+            continue
+        if _a0 > 0:
+            _got_ids_now.add(_a0)
+    # ⚠ 2026-12-17：帖子数相等不代表集合相等（今天 20:35 档实测：plan 1021 帖含 2 帖
+    #   采集前被源站删的；分片又实时新收 2 帖 → 总数正好抵消）。只比 len 会跳过整段求证，
+    #   _gone_deleted_ids 保持空 → unfinished 里那 2 帖无法剔除 → 整档假判失败。
+    if target and (len(merged) != target or (planned_set and _got_ids_now != planned_set)):
         got_ids = set()
         for _p in merged:
             try:
