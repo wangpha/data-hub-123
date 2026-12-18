@@ -264,6 +264,29 @@ def test_window_hit_runs_the_slot_and_dates_it_today(tmp_path):
     assert got == {"should_run": "1", "slot": "12:00", "slot_date": "2026-12-13"}
 
 
+def test_schedule_window_hit_skips_when_the_slot_is_already_completed_today(tmp_path):
+    """12-18 实测：20:19 延迟的 schedule 命中 19:50 窗口，19:50 档 20:03 已发布完成
+    → 不得再跑一整轮（会与 20:35 准点轮重叠抢并发位）。"""
+    got, log = _run_gate(tmp_path, "", "schedule", _at(20, 19),
+                         completed=["12:00", "15:00", "18:00", "19:50"])
+    assert got == {"should_run": "0", "slot": "already-done"}, log
+    assert "19:50 档今天已完成" in log, log
+
+
+def test_schedule_window_hit_still_runs_when_the_slot_is_not_completed_today(tmp_path):
+    """同一窗口内若该档还没完成（闹钟漏触发/失败）→ 照旧放行，不会漏档。"""
+    got, log = _run_gate(tmp_path, "", "schedule", _at(20, 19),
+                         completed=["12:00", "15:00", "18:00"])
+    assert got == {"should_run": "1", "slot": "19:50", "slot_date": "2026-12-13"}, log
+
+
+def test_manual_window_trigger_is_not_skipped_by_completed_slots(tmp_path):
+    """已完成的档位仍允许手动/闹钟在窗口内补采；跳过只针对 schedule 自动兜底。"""
+    got, log = _run_gate(tmp_path, "19:50", "workflow_dispatch", _at(20, 19),
+                         completed=["12:00", "15:00", "18:00", "19:50"])
+    assert got == {"should_run": "1", "slot": "19:50", "slot_date": "2026-12-13"}, log
+
+
 def test_gate_emits_a_date_on_every_run_path():
     script = _gate_script("", "schedule")
     assert script.count('echo "slot_date=') == 3, "三条放行路径（命中窗口 / 手动 / 自愈补跑）都必须给出版位日"

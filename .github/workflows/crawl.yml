@@ -676,6 +676,23 @@ jobs:
             fi
           done
           if [ -n "$HIT_NAME" ]; then
+            # ⚠ 2026-12-18 根因修复（run 50293810370 实测：20:19 延迟的 schedule 命中 19:50 窗口，
+            #   而 19:50 档 20:03 已发布完成、manifest.completedSlots 已记 19:50 →
+            #   兜底轮又跑了一整轮并与 20:35 准点轮重叠抢并发位）：
+            #   schedule 自动触发命中窗口后先查该档今天是否已完成；已完成直接跳过。
+            #   闹钟/手动触发（IS_MANUAL=1）不查，保留随时手补；查不到/未完成照旧放行，不会漏档。
+            if [ "$IS_MANUAL" = "0" ] && [ -n "${DATA_TOKEN:-}" ]; then
+              _WIN_DONE=$(curl -sS --max-time 30 -H "Authorization: Bearer $DATA_TOKEN" \
+                -H "Accept: application/vnd.github.raw" \
+                "https://api.github.com/repos/wangpha/data-hub-123-store/contents/manifest.json" 2>/dev/null \
+                | NOW_YMD="$NOW_YMD" HIT_NAME="$HIT_NAME" python3 -c "import sys,json,os;d=json.load(sys.stdin) if sys.stdin else {};cs=d.get('completedSlots') or {};print('1' if cs.get('date')==os.environ['NOW_YMD'] and os.environ['HIT_NAME'] in (cs.get('slots') or []) else '0')" 2>/dev/null || true)
+              if [ "$_WIN_DONE" = "1" ]; then
+                echo "⏭ 自动触发：$HIT_NAME 档今天已完成（manifest.completedSlots）→ 跳过本轮（避免重复跑抢并发位）"
+                echo "should_run=0" >> "$GITHUB_OUTPUT"
+                echo "slot=already-done" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
             # ⚠ 2026-12-13：带「(补跑)」的手动触发保留原名。这个后缀是 Job14 的防连锁标记：
             #   改写成准点档位名的话，补跑轮自己失败时它的 Job14 会把自己当成准点轮再触发一次，
             #   窗口内快速失败就会一轮接一轮。
