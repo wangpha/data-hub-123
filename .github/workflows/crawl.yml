@@ -656,6 +656,24 @@ jobs:
           echo "五档：$SLOTS_NAME → 分钟 $SLOTS_MIN"
           NOW_MIN=$(( NOW_H * 60 + NOW_M ))
 
+          # 查数据仓 manifest：schedule 自动触发在窗口内据此跳过已完成档位；窗口外用于自愈补跑
+          LAST_TS=""
+          DONE_SLOTS=""
+          DONE_DATE=""
+          if [ "$IS_MANUAL" = "0" ] && [ -n "${DATA_TOKEN:-}" ]; then
+            BODY=$(curl -sS --max-time 30 -H "Authorization: Bearer $DATA_TOKEN" -H "Accept: application/vnd.github.raw" "https://api.github.com/repos/wangpha/data-hub-123-store/contents/manifest.json" 2>/dev/null || true)
+            LAST_TS=$(echo "$BODY" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('generatedAt') or '')" 2>/dev/null || true)
+            DONE_SLOTS=$(echo "$BODY" | python3 -c "import sys,json;d=json.load(sys.stdin) if sys.stdin else {};cs=(d.get('completedSlots') or {});print((cs.get('date') or ''),' ',' '.join(cs.get('slots') or [])) if isinstance(cs,dict) else ''" || true)
+          fi
+          echo "数据仓 manifest.generatedAt = ${LAST_TS:-（取不到）}"
+          if [ -n "$DONE_SLOTS" ]; then
+            DONE_DATE=$(echo "$DONE_SLOTS" | cut -d' ' -f1)
+            DONE_SLOTS=$(echo "$DONE_SLOTS" | cut -d' ' -f2-)
+            echo "manifest.completedSlots = date=${DONE_DATE:-（空）} slots=${DONE_SLOTS:-（空）}"
+          elif [ "$IS_MANUAL" = "0" ]; then
+            echo "manifest 无 completedSlots（旧格式）→ 退回时间推导"
+          fi
+
           # ① 窗口内（±10 分钟）→ 直接放行
           # ⚠ 2026-11-23 用户要求「没触发也要几分钟内补上」：
           #   WIN 从 10 放宽到 29（档后 30 分钟内任何触发都算正常命中）。
@@ -676,22 +694,11 @@ jobs:
             fi
           done
           if [ -n "$HIT_NAME" ]; then
-            # ⚠ 2026-12-18 根因修复（run 50293810370 实测：20:19 延迟的 schedule 命中 19:50 窗口，
-            #   而 19:50 档 20:03 已发布完成、manifest.completedSlots 已记 19:50 →
-            #   兜底轮又跑了一整轮并与 20:35 准点轮重叠抢并发位）：
-            #   schedule 自动触发命中窗口后先查该档今天是否已完成；已完成直接跳过。
-            #   闹钟/手动触发（IS_MANUAL=1）不查，保留随时手补；查不到/未完成照旧放行，不会漏档。
-            if [ "$IS_MANUAL" = "0" ] && [ -n "${DATA_TOKEN:-}" ]; then
-              _WIN_DONE=$(curl -sS --max-time 30 -H "Authorization: Bearer $DATA_TOKEN" \
-                -H "Accept: application/vnd.github.raw" \
-                "https://api.github.com/repos/wangpha/data-hub-123-store/contents/manifest.json" 2>/dev/null \
-                | NOW_YMD="$NOW_YMD" HIT_NAME="$HIT_NAME" python3 -c "import sys,json,os;d=json.load(sys.stdin) if sys.stdin else {};cs=d.get('completedSlots') or {};print('1' if cs.get('date')==os.environ['NOW_YMD'] and os.environ['HIT_NAME'] in (cs.get('slots') or []) else '0')" 2>/dev/null || true)
-              if [ "$_WIN_DONE" = "1" ]; then
-                echo "⏭ 自动触发：$HIT_NAME 档今天已完成（manifest.completedSlots）→ 跳过本轮（避免重复跑抢并发位）"
-                echo "should_run=0" >> "$GITHUB_OUTPUT"
-                echo "slot=already-done" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
+            # ⚠ 2026-12-18：schedule 兜底命中窗口时若该档今天已完成则跳过（手动/闹钟不查）
+            if [ "$IS_MANUAL" = "0" ] && [ -n "$DONE_DATE" ] && [ "$DONE_DATE" = "$NOW_YMD" ]; then
+              case " $DONE_SLOTS " in
+                *" $HIT_NAME "*) echo "⏭ 自动触发：$HIT_NAME 档今天已完成 → 跳过本轮"; echo "should_run=0" >> "$GITHUB_OUTPUT"; echo "slot=already-done" >> "$GITHUB_OUTPUT"; exit 0 ;;
+              esac
             fi
             # ⚠ 2026-12-13：带「(补跑)」的手动触发保留原名。这个后缀是 Job14 的防连锁标记：
             #   改写成准点档位名的话，补跑轮自己失败时它的 Job14 会把自己当成准点轮再触发一次，
@@ -724,41 +731,7 @@ jobs:
           fi
           echo "未在五档窗口内（当前 $NOW_MIN 分，窗口 5 个），检查是否需要补跑…"
 
-          # ② 自愈补跑：查数据仓 manifest 的 generatedAt，判断今天跑过哪一档
-          LAST_TS=""
-          if [ -n "${DATA_TOKEN:-}" ]; then
-            BODY=$(curl -sS --max-time 30 -H "Authorization: Bearer $DATA_TOKEN" -H "Accept: application/vnd.github.raw" "https://api.github.com/repos/wangpha/data-hub-123-store/contents/manifest.json" 2>/dev/null || true)
-            LAST_TS=$(echo "$BODY" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('generatedAt') or '')" 2>/dev/null || true)
-          fi
-          echo "数据仓 manifest.generatedAt = ${LAST_TS:-（取不到）}"
-
-          # ------------------------------------------------------------------
-          # ⚠ 2026-11-24 根因修复（实测：今天五档只完成 1 档，其余 4 档永不补跑）
-          #   原来的判据是「manifest.generatedAt >= 该档时间 → 该档跑过了」，
-          #   但 generatedAt 只是「最后一次 publish 的时间」，不记录跑过哪几档：
-          #     23:24 发布后 generatedAt=23:24
-          #     → 15:00/18:00/20:10/20:40 四档全被判「跑过了」→ 永远不补跑
-          #   现在读 manifest.completedSlots（publish 写入的当天已完成档位列表），
-          #   做**精确**判断；旧 manifest 没有该字段时退回时间推导（向后兼容）。
-          # ------------------------------------------------------------------
-          DONE_SLOTS=""
-          DONE_DATE=""
-          if [ -n "${DATA_TOKEN:-}" ]; then
-            # ⚠ 2026-12-13：这一行原来多一个右括号（`else '')`），Python 一直报 SyntaxError，
-            #   又被 2>/dev/null 吞掉 → completedSlots 从 11-24 上线起**从未被读到过**，
-            #   gate 一直在走下面的时间推导兜底：最后一次发布时间之前的档位全算「跑过」，
-            #   失败的档位永远不补（12-09 的 15:00 / 18:00 / 19:50 就是这样漏掉的）。
-            #   现在不再隐藏报错：解析失败会在 gate 日志里直接看到 Python 的 traceback。
-            DONE_SLOTS=$(echo "$BODY" | python3 -c "import sys,json;d=json.load(sys.stdin) if sys.stdin else {};cs=(d.get('completedSlots') or {});print((cs.get('date') or ''),' ',' '.join(cs.get('slots') or [])) if isinstance(cs,dict) else ''" || true)
-          fi
-          if [ -n "$DONE_SLOTS" ]; then
-            DONE_DATE=$(echo "$DONE_SLOTS" | cut -d' ' -f1)
-            DONE_SLOTS=$(echo "$DONE_SLOTS" | cut -d' ' -f2-)
-            echo "manifest.completedSlots = date=${DONE_DATE:-（空）} slots=${DONE_SLOTS:-（空）}"
-          else
-            echo "manifest 无 completedSlots（旧格式）→ 退回时间推导"
-          fi
-
+          # ② 自愈补跑（manifest 已在窗口判断前查询；旧 manifest 无 completedSlots 时退回时间推导）
           # generatedAt 形如 2026-11-21T22:30:59+0000（UTC）→ 转北京时间
           LAST_MIN_OF_DAY=""
           LAST_YMD=""
