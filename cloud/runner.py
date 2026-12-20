@@ -4085,7 +4085,7 @@ def do_shard(args) -> int:
     #   标成 not_processed / budget_skipped；旧代码只看 missingIds/rest_ids，误判
     #   「本片无遗漏」并删除预写的 unfinished → merge 汇总时才发现 265 张图无 OCR，
     #   整档失败、19:50 档缺失。现在把含未处理图片的帖子并入 unfinished：
-    #   不再静默放行残缺分片；配合 aocai 加片（3→5）从源头避免预算截断。
+    #   不再静默放行残缺分片；配合 SHARD_MAP 12/4/2 与缓存池回收的根因修复从源头避免预算截断。
     _ocr_incomplete = set()
     try:
         _ocr_incomplete = _collect_budget_skipped_posts(out_root)
@@ -4103,11 +4103,11 @@ def do_shard(args) -> int:
             {
                 "source": source, "shard": shard_index,
                 "ids": sorted(int(x) for x in _miss),
-                "reason": f"扫列表漏帖且按 id 补详情失败 {len(_miss)} 帖（分页抖动）",
+                "reason": f"分片未完成 {len(_miss)} 帖（漏帖补不齐/时间预算未处理图片）",
                 "ts": _beijing_now_iso(),
             },
         )
-        log(f"[shard] ⚠ {len(_miss)} 帖补不上，已写 unfinished 清单（merge 将判本档不通过）：{sorted(_miss)[:8]}")
+        log(f"[shard] ⚠ {len(_miss)} 帖未完成，已写 unfinished 清单（merge 将判本档不通过）：{sorted(_miss)[:8]}")
     else:
         # ⚠ 2026-11-24 根因修复（run 45291007783 实测：merge 报「分片遗留 563 帖」→
         #   误补抓 34 帖 → 那 34 帖没有图片/OCR → fullText 缺失率 36.4% → 整轮失败）：
@@ -4689,7 +4689,8 @@ def _collect_budget_skipped_posts(out_root) -> set[int]:
             if not isinstance(post, dict):
                 continue
             if _has_skipped(post):
-                pid = post.get("id") or post.get("postId") or post.get("tid")
+                # 真实产物（三源）的帖子主键是 articleId；id/postId/tid 只是兼容兜底
+                pid = post.get("articleId") or post.get("id") or post.get("postId") or post.get("tid")
                 if pid is not None:
                     try:
                         ids.add(int(pid))

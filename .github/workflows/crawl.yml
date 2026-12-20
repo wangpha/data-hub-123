@@ -213,14 +213,14 @@ env:
   #
   #   18 片怎么分：按「冷启动最坏情况也不超 media 预算 25 分钟」倒推
   #   （341 期实测：dahkg 19588 图 / aocai 6281 图 / tuku 3028 图，冷吞吐 1.50 图/秒）：
-  #     dahkg 13 片 → 1507 图/片 → 16.7 分钟 ✅
-  #     aocai  3 片 → 2094 图/片 → 23.3 分钟 ✅（预算 25 分钟）
+  #     dahkg 12 片 → 1632 图/片 → 18.1 分钟 ✅
+  #     aocai  4 片 → 1570 图/片 → 17.5 分钟 ✅（预算 25 分钟）
   #     tuku   2 片 → 1514 图/片 → 16.8 分钟 ✅（tuku 必须 >=2，见 de86267）
-  #   若反过来砍 aocai 到 2 片：3140 图/片 → 34.9 分钟 > 25 分钟预算 → 必然截断丢数据。
-  #
-  #   代价：片数变化会让该源被挪动的作者换片 → 他们那部分图当档冷启动。
-  #   14→13 只挪 1/14 的作者（约 1400 图分摊到 13 片 ≈ 108 图/片 ≈ 72 秒），可接受。
-  SHARD_MAP: "dahkg:13,aocai:5,tuku:2"
+  #   ⚠ 2026-12-21：不能用 aocai:5（13+5+2=20 片）—— 并发上限 20 = 分片 + 1 Watchdog + 1 闹钟，
+  #     20 片会挤掉 Watchdog/闹钟的并发位（排队）；总量保持 18 片，从 dahkg 挪 1 片给 aocai
+  #     （dahkg 每片新识别仅 14~400 图、余量极大；aocai 冷启动更重）。
+  #   代价：片数变化会让该源被挪动的作者换片 → 他们那部分图当档冷启动（12:00 新期冷启动代价≈0）。
+  SHARD_MAP: "dahkg:12,aocai:4,tuku:2"
   # 分片 job 的真实 timeout（秒）。budget.timeouts_from_env() 用它算每片容量，
   # **必须与下面 shard_* job 的 timeout-minutes 一致**（当前 58 分 → 58×60=3480）。
   # ⚠ 2026-11-28 修正：原注释写「40 分 → 2400」，是早期值，后来调到 58 分但注释没跟着改，
@@ -846,7 +846,7 @@ jobs:
                       m[k.strip()] = max(1, int(v.strip()))
                   except ValueError:
                       pass
-          for src, default in (("dahkg", 13), ("aocai", 5), ("tuku", 2)):
+          for src, default in (("dahkg", 12), ("aocai", 4), ("tuku", 2)):
               n = m.get(src, default)
               print(f"shards_{src}=" + json.dumps(list(range(n))))
               print(f"count_{src}=" + str(n))
@@ -1202,7 +1202,9 @@ jobs:
             [ -d "$d" ] || continue
             cp -n "work/meta-cache/$PERIOD/"*.json "$d/" 2>/dev/null || true
             mkdir -p "$d/ocr"
-            cp -n work/ocr-cache/ocr/*.json "$d/ocr/" 2>/dev/null || true
+            # ⚠ 2026-12-21：池子 >30k 个 json 时 `cp ... *.json` 通配展开会超 ARG_MAX（bash 子进程 stderr 被 2>/dev/null 吞掉→静默 0 拷贝）
+            #   改用 find -exec ... + 分批传参，无参数长度上限
+            find work/ocr-cache/ocr -maxdepth 1 -type f -name '*.json' -exec cp -n -t "$d/ocr/" {} + || true
             n=$((n+1))
           done
           echo "铺回 $n 个 .cache（meta 期号=$PERIOD / OCR $(ls work/ocr-cache/ocr 2>/dev/null | wc -l) 个文件）"
@@ -1398,7 +1400,9 @@ jobs:
           for d in $(find work/out -type d -name .cache 2>/dev/null | grep -v '/历史回采/' | grep -v '/49图库/'); do
             [ -d "$d" ] || continue
             cp -f "$d"/*.json "work/meta-cache/$PERIOD/" 2>/dev/null || true
-            cp -f "$d"/ocr/*.json work/ocr-cache/ocr/ 2>/dev/null || true
+            # ⚠ 2026-12-21 根因修复（12-20 19:50 aocai#0 实测：池子 31645 → 回收 31645，+0；目录 32744 个 json 通配展开超 ARG_MAX，
+            #   bash 报错进了 2>/dev/null → 静默 0 拷贝 → 该片每档都重认 ~1000 图，慢 CPU 上必然预算截断）
+            find "$d/ocr" -maxdepth 1 -type f -name '*.json' -exec cp -f -t work/ocr-cache/ocr/ {} + || true
           done
           echo "meta($PERIOD): $(ls work/meta-cache/$PERIOD 2>/dev/null | wc -l) 个；ocr: $(ls work/ocr-cache/ocr 2>/dev/null | wc -l) 个"
       - name: 缓存体积检查（超 500MB 才瘦身）
@@ -1644,7 +1648,9 @@ jobs:
             [ -d "$d" ] || continue
             cp -n "work/meta-cache/$PERIOD/"*.json "$d/" 2>/dev/null || true
             mkdir -p "$d/ocr"
-            cp -n work/ocr-cache/ocr/*.json "$d/ocr/" 2>/dev/null || true
+            # ⚠ 2026-12-21：池子 >30k 个 json 时 `cp ... *.json` 通配展开会超 ARG_MAX（bash 子进程 stderr 被 2>/dev/null 吞掉→静默 0 拷贝）
+            #   改用 find -exec ... + 分批传参，无参数长度上限
+            find work/ocr-cache/ocr -maxdepth 1 -type f -name '*.json' -exec cp -n -t "$d/ocr/" {} + || true
             n=$((n+1))
           done
           echo "铺回 $n 个 .cache（meta 期号=$PERIOD / OCR $(ls work/ocr-cache/ocr 2>/dev/null | wc -l) 个文件）"
@@ -1701,7 +1707,9 @@ jobs:
           for d in $(find work/out -type d -name .cache 2>/dev/null | grep -v '/历史回采/' | grep -v '/49图库/'); do
             [ -d "$d" ] || continue
             cp -f "$d"/*.json "work/meta-cache/$PERIOD/" 2>/dev/null || true
-            cp -f "$d"/ocr/*.json work/ocr-cache/ocr/ 2>/dev/null || true
+            # ⚠ 2026-12-21 根因修复（12-20 19:50 aocai#0 实测：池子 31645 → 回收 31645，+0；目录 32744 个 json 通配展开超 ARG_MAX，
+            #   bash 报错进了 2>/dev/null → 静默 0 拷贝 → 该片每档都重认 ~1000 图，慢 CPU 上必然预算截断）
+            find "$d/ocr" -maxdepth 1 -type f -name '*.json' -exec cp -f -t work/ocr-cache/ocr/ {} + || true
           done
           echo "meta($PERIOD): $(ls work/meta-cache/$PERIOD 2>/dev/null | wc -l) 个；ocr: $(ls work/ocr-cache/ocr 2>/dev/null | wc -l) 个"
       # ⚠ 2026-12-08 根因修复（实测 69 张已识别的图被重新识别）：
@@ -1993,7 +2001,9 @@ jobs:
             [ -d "$d" ] || continue
             cp -n "work/meta-cache/$PERIOD/"*.json "$d/" 2>/dev/null || true
             mkdir -p "$d/ocr"
-            cp -n work/ocr-cache/ocr/*.json "$d/ocr/" 2>/dev/null || true
+            # ⚠ 2026-12-21：池子 >30k 个 json 时 `cp ... *.json` 通配展开会超 ARG_MAX（bash 子进程 stderr 被 2>/dev/null 吞掉→静默 0 拷贝）
+            #   改用 find -exec ... + 分批传参，无参数长度上限
+            find work/ocr-cache/ocr -maxdepth 1 -type f -name '*.json' -exec cp -n -t "$d/ocr/" {} + || true
             n=$((n+1))
           done
           echo "铺回 $n 个 .cache（meta 期号=$PERIOD / OCR $(ls work/ocr-cache/ocr 2>/dev/null | wc -l) 个文件）"
@@ -2051,7 +2061,9 @@ jobs:
           for d in $(find work/out -type d -name .cache 2>/dev/null | grep -v '/历史回采/' | grep -v '/49图库/'); do
             [ -d "$d" ] || continue
             cp -f "$d"/*.json "work/meta-cache/$PERIOD/" 2>/dev/null || true
-            cp -f "$d"/ocr/*.json work/ocr-cache/ocr/ 2>/dev/null || true
+            # ⚠ 2026-12-21 根因修复（12-20 19:50 aocai#0 实测：池子 31645 → 回收 31645，+0；目录 32744 个 json 通配展开超 ARG_MAX，
+            #   bash 报错进了 2>/dev/null → 静默 0 拷贝 → 该片每档都重认 ~1000 图，慢 CPU 上必然预算截断）
+            find "$d/ocr" -maxdepth 1 -type f -name '*.json' -exec cp -f -t work/ocr-cache/ocr/ {} + || true
           done
           echo "meta($PERIOD): $(ls work/meta-cache/$PERIOD 2>/dev/null | wc -l) 个；ocr: $(ls work/ocr-cache/ocr 2>/dev/null | wc -l) 个"
       # ⚠ 2026-12-08 根因修复（实测 69 张已识别的图被重新识别）：
