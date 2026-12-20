@@ -220,7 +220,7 @@ env:
   #
   #   代价：片数变化会让该源被挪动的作者换片 → 他们那部分图当档冷启动。
   #   14→13 只挪 1/14 的作者（约 1400 图分摊到 13 片 ≈ 108 图/片 ≈ 72 秒），可接受。
-  SHARD_MAP: "dahkg:13,aocai:3,tuku:2"
+  SHARD_MAP: "dahkg:13,aocai:5,tuku:2"
   # 分片 job 的真实 timeout（秒）。budget.timeouts_from_env() 用它算每片容量，
   # **必须与下面 shard_* job 的 timeout-minutes 一致**（当前 58 分 → 58×60=3480）。
   # ⚠ 2026-11-28 修正：原注释写「40 分 → 2400」，是早期值，后来调到 58 分但注释没跟着改，

@@ -4080,6 +4080,23 @@ def do_shard(args) -> int:
 
     # 补齐失败的帖写进 unfinished，交 merge 补抓（不静默丢）
     _miss = sink.get("missingIds") or []
+    # 2026-12-21 根因修复（20:18 run 50624136910 / 19:50 run 50621291542 实测）：
+    #   分片把帖子都跑完了，但 forum.process_media 因时间预算到点把剩余批次的图片
+    #   标成 not_processed / budget_skipped；旧代码只看 missingIds/rest_ids，误判
+    #   「本片无遗漏」并删除预写的 unfinished → merge 汇总时才发现 265 张图无 OCR，
+    #   整档失败、19:50 档缺失。现在把含未处理图片的帖子并入 unfinished：
+    #   不再静默放行残缺分片；配合 aocai 加片（3→5）从源头避免预算截断。
+    _ocr_incomplete = set()
+    try:
+        _ocr_incomplete = _collect_budget_skipped_posts(out_root)
+    except Exception as _exc:  # noqa: BLE001 - 检测失败只告警，merger 仍有独立防线
+        log(f"[shard] ⚠ 扫描未处理图片失败：{type(_exc).__name__}: {_exc}")
+    if _ocr_incomplete:
+        _miss = sorted(set(int(x) for x in _miss) | {int(x) for x in _ocr_incomplete})
+        log(
+            f"[shard] ❌ {len(_ocr_incomplete)} 帖存在时间预算未处理的图片（not_processed/budget_skipped）"
+            f" → 并入 unfinished，不再误报「本片无遗漏」"
+        )
     if _miss:
         _guard.save_json(
             work / "unfinished" / f"unfinished_{source}_{shard_index}.json",
@@ -4642,6 +4659,43 @@ def _keep_published_replies(merged: list[dict], published: list[dict] | None, lo
 #:   error            重试 3 轮仍抛异常
 #:   not_downloaded   文件落盘了但 OCR 没跑（tuku 批次超时后下载线程回写 localPath）
 _OCR_FAILED_STATUSES = ("error", "not_downloaded")
+
+
+def _collect_budget_skipped_posts(out_root) -> set[int]:
+    """扫描分片产物 posts.json，返回含未处理图片（not_processed/budget_skipped）的帖子 id。"""
+    import json as _json
+
+    def _has_skipped(node) -> bool:
+        if isinstance(node, dict):
+            ocr = node.get("ocr")
+            if isinstance(ocr, dict) and str(ocr.get("status") or "").strip().lower() in ("not_processed", "budget_skipped"):
+                return True
+            return any(_has_skipped(v) for v in node.values() if isinstance(v, (dict, list)))
+        if isinstance(node, list):
+            return any(_has_skipped(v) for v in node if isinstance(v, (dict, list)))
+        return False
+
+    ids: set[int] = set()
+    root = Path(out_root)
+    if not root.is_dir():
+        return ids
+    for path in root.rglob("posts.json"):
+        try:
+            data = _json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        posts = data if isinstance(data, list) else (data.get("posts") if isinstance(data, dict) else None)
+        for post in posts or []:
+            if not isinstance(post, dict):
+                continue
+            if _has_skipped(post):
+                pid = post.get("id") or post.get("postId") or post.get("tid")
+                if pid is not None:
+                    try:
+                        ids.add(int(pid))
+                    except (TypeError, ValueError):
+                        pass
+    return ids
 
 
 def _classify_product_ocr(ocr: dict) -> str:
