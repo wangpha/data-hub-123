@@ -141,6 +141,12 @@ _PROBE_ALLOWED_HOST_SUFFIXES = (
     "mnvtp.com",            # aocai 备用图床
     "49tuku.com",           # tuku 图床
     "jlidesign.com",        # tuku 图床（jmz/amo.jlidesign.com:4949，346 期全部图片）
+    # aocai 源站自身的 UpLoadPic 图床节点（源站 a.txt 的 upLoad_urls / 接口 imgs 下发的 IP 节点；
+    # 2026-12-23 帖 3270893 回复图 154.91.180.121:8080/UpLoadPic/... 源站 404 却因不在白名单被记 unknown 卡死发布）：
+    "154.91.180.121",       # 源站下发的上传图床节点（12-23 实跑：源站 API imgs 原样下发此 IP:8080）
+    "198.16.61.58",         # a.txt baseUrlMap.upLoad_urls / tkkj_urls（实测承载同一 /UpLoadPic 应用）
+    "120.26.6.73",          # a.txt baseUrlMap.upLoad_urls（http://120.26.6.73:8080/UpLoadPic）
+    "103.44.246.72",        # a.txt baseUrlMap.tkkj_urls（实测承载同一 /UpLoadPic 应用）
 )
 # ⚠ 2026-12-12（run 48882497820 实测：dahkg 2 张回复图源站 404，本档却被判不通过）：
 #   上面这份白名单原来漏了 0ltx3a.com 和 jlidesign.com —— 也就是 tuku 的全部图片、
