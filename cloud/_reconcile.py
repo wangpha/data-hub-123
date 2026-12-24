@@ -136,6 +136,7 @@ def _v27_only_in_private_delivery(url: str) -> bool:
 #: 可用环境变量 QODE_PROBE_ALLOWED_HOSTS 追加（逗号分隔）。
 _PROBE_ALLOWED_HOST_SUFFIXES = (
     "53040qq.com",          # dahkg 图床（走 Cloudflare）
+    "53040tt.com",          # dahkg 图床同源孪生域（如 tuku20261215.53040tt.com，358 期上万张正文/回复图在此域下）
     "0ltx3a.com",           # dahkg 第二图床（http，336 期 55 张 / 346 期 66 张）
     "aliyuncs.com",         # aocai OSS 图床
     "mnvtp.com",            # aocai 备用图床
@@ -189,17 +190,8 @@ def _probe_ip_is_public(ip_text: str) -> bool:
     )
 
 
-def safe_probe_url(url: str) -> tuple[bool, str]:
-    """校验求证 URL 是否允许发起请求。
-
-    三重校验（任一不通过即拒绝，调用方如实记为 unknown、不阻塞）：
-      ① 协议只允许 http/https
-      ② host 必须命中源站域名白名单
-      ③ 解析出的**每一条** A/AAAA 记录都必须是公网地址
-         （任何一条落在内网就拒绝 → 防 DNS rebinding、防打云元数据/本机服务）
-
-    返回 `(allowed, reason)`；allowed=False 时 reason 说明拒绝原因。
-    """
+def _safe_probe_public_url(url: str) -> tuple[bool, str]:
+    """协议白名单 + 解析后全公网 IP 校验（safe_probe_url 的物理安全边界部分，不含域名白名单）。"""
     try:
         parsed = urlparse(url)
     except ValueError:
@@ -207,8 +199,6 @@ def safe_probe_url(url: str) -> tuple[bool, str]:
     if parsed.scheme not in ("http", "https"):
         return False, f"协议不允许：{parsed.scheme or '(空)'}"
     host = (parsed.hostname or "").strip().lower()
-    if not _probe_host_allowed(host):
-        return False, f"非源站域名：{parsed.netloc or '(空)'}"
     try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
@@ -221,6 +211,27 @@ def safe_probe_url(url: str) -> tuple[bool, str]:
     if blocked:
         return False, f"解析到非公网地址：{blocked[:3]}"
     return True, ""
+
+
+def safe_probe_url(url: str) -> tuple[bool, str]:
+    """校验求证 URL 是否允许发起请求。
+
+    三重校验（任一不通过即拒绝，调用方如实记为 unknown）：
+      ① 协议只允许 http/https
+      ② host 必须命中源站域名白名单
+      ③ 解析出的**每一条** A/AAAA 记录都必须是公网地址
+         （任何一条落在内网就拒绝 → 防 DNS rebinding、防打云元数据/本机服务）
+
+    返回 `(allowed, reason)`；allowed=False 时 reason 说明拒绝原因。
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False, "url 解析失败"
+    host = (parsed.hostname or "").strip().lower()
+    if not _probe_host_allowed(host):
+        return False, f"非源站域名：{parsed.netloc or '(空)'}"
+    return _safe_probe_public_url(url)
 
 
 # ---------------------------------------------------------------------------
@@ -1224,6 +1235,7 @@ def probe_image_urls(
     workers: int = 24,
     hard_cap_sec: float = 240.0,
     shard_errors: dict[str, str] | None = None,
+    extra_allowed_hosts: set[str] | None = None,
 ) -> dict:
     """逐张向源站求证：这张没下载下来的图，到底是谁的问题。
 
@@ -1245,6 +1257,12 @@ def probe_image_urls(
     `shard_errors`：分片记录的每张图下载失败原因（url → 原因），只用于一处判别 ——
     图床求证超时 / 断开、而分片当时记的是图床明确回 5xx 的 aocai 旧图床图片，
     再去 OSS 私有交付区求证（见 `_probe_one` 末尾）。不传则这一处照旧记 unknown。
+
+    `extra_allowed_hosts`：本批产物里已经成功下载/缓存命中的图片所在 host 集合。
+    源站图床域名由接口动态下发且会轮换（12-12 漏 0ltx3a、12-23 漏上传 IP、12-24 漏 53040tt），
+    静态后缀表不可能永远追得上。对这些「本批已被下载器实测连通过的图床 host」允许求证，
+    但仍走与 `safe_probe_url` 完全相同的 http/https 协议 + getaddrinfo 全公网 IP 校验
+    （SSRF 防线一分不松），且每次重定向跳点同样过这道校验。
     """
     import time as _time
 
@@ -1253,6 +1271,24 @@ def probe_image_urls(
     say = log or (lambda message: None)
     result: dict[str, dict] = {}
     _shard_errors = shard_errors or {}
+    _extra_hosts = {
+        str(h or "").strip().lower() for h in (extra_allowed_hosts or ()) if str(h or "").strip()
+    }
+
+    def _check_allowed(u: str) -> tuple[bool, str]:
+        # safe_probe_url 保持单参数调用（兼容外部对 safe_probe_url 的替换与审计）；
+        # 仅当它以「非源站域名」拒绝、且该 host 属于本批已成功下载过的图床 host 时，
+        # 走同一套协议 + 公网 IP 校验放行。
+        ok, why = safe_probe_url(u)
+        if ok or not _extra_hosts or not str(why).startswith("非源站域名"):
+            return ok, why
+        try:
+            h = (urlparse(u).hostname or "").strip().lower()
+        except ValueError:
+            return ok, why
+        if h in _extra_hosts:
+            return _safe_probe_public_url(u)
+        return ok, why
 
     def _probe_one(url: str) -> None:
         """求证单张图（并发执行体）。"""
@@ -1261,12 +1297,11 @@ def probe_image_urls(
         # ⚠ 2026-12-05 安全边界：url 来自产物里的源站图片地址（非外部输入），
         #   但仍在发起请求前做协议 + 域名白名单 + 解析后 IP 边界三重校验
         #   （见 safe_probe_url）。不通过则如实记 unknown，不请求、不阻塞。
-        _allowed, _why = safe_probe_url(url)
+        _allowed, _why = _check_allowed(url)
         if not _allowed:
-            # 被拒 = 这张图无法向源站求证 → 防线2 会判不通过。必须把原因打出来，
-            # 否则日志里只有「能下到却没下 0 / 源站404或空 0 ← 不通过」，无从查起
-            # （run 48882497820 就是白名单漏了图床域名，一行解释都没有）。
-            result[url] = {"kind": "unknown", "error": f"拒绝求证：{_why}"}
+            # 被拒 = 这张图根本没向源站发求证请求 → 防线2 必须按 unknown 判不通过。
+            # 打 refused=True 防止调用方把它当「源站瞬时波动」静默吞掉（2026-12-24 事故根因）。
+            result[url] = {"kind": "unknown", "refused": True, "error": f"拒绝求证：{_why}"}
             say(f"[求证图片] unknown -> 拒绝求证（{_why}），本档不通过：{url[-60:]}")
             return
 
@@ -1302,7 +1337,7 @@ def probe_image_urls(
                 if location is None:
                     return code, got
                 target = urljoin(target, location)
-                _ok, _why = safe_probe_url(target)
+                _ok, _why = _check_allowed(target)
                 if not _ok:
                     raise ValueError(f"拒绝跟随重定向：{_why}")
             raise ValueError(f"重定向超过 {_PROBE_MAX_REDIRECTS} 跳，停止跟随")
@@ -1700,6 +1735,8 @@ def reconcile_images(
     missing_file_total = 0
     no_declared = 0
     bad_urls: list[str] = []
+    #: 本批已成功/缓存命中图片的 host 集合（源站实际在用的图床节点，供求证器动态放行，防硬编码白名单滞后）
+    ok_image_hosts: set[str] = set()
     #: 分片下载时记录的真实错误：{url: "503 Server Error: …"}，用来区分
     #: 「源站瞬时故障」与「我方没下」。
     shard_errors: dict[str, str] = {}
@@ -1768,6 +1805,11 @@ def reconcile_images(
                     if ("源站限流" in _derr) or ("ratelimited" in _derr.lower()) or ("rate_limited" in _derr.lower()):
                         rate_limited_total += 1
                         url_is_rate_limited.add(url)
+        for _im_ok in body_imgs:
+            if str((_im_ok or {}).get("downloadStatus") or "") in _OK_STATUS:
+                _uh = (urlparse(str((_im_ok or {}).get("url") or "")).hostname or "").strip().lower()
+                if _uh:
+                    ok_image_hosts.add(_uh)
         missing_files: list[str] = []
         if files_checkable:
             for img in body_imgs:
@@ -1802,6 +1844,9 @@ def reconcile_images(
         for _img in _reply_all_imgs:
             _st = str(_img.get("downloadStatus") or "").strip().lower()
             if _st in _OK_STATUS:
+                _uh2 = (urlparse(str(_img.get("url") or "")).hostname or "").strip().lower()
+                if _uh2:
+                    ok_image_hosts.add(_uh2)
                 continue
             if _st == "corrupt":
                 # 与正文图同档：源站给的坏图，物理不可救，只记清单
@@ -1947,7 +1992,9 @@ def reconcile_images(
     if bad_urls and probe_bad_images:
         uniq = list(dict.fromkeys(bad_urls))
         say(f"[防线2] 有 {len(uniq)} 张图下载状态异常，逐张向源站求证…")
-        probe = probe_image_urls(uniq, log=log, shard_errors=shard_errors)
+        probe = probe_image_urls(
+            uniq, log=log, shard_errors=shard_errors, extra_allowed_hosts=ok_image_hosts
+        )
         # ⚠ 2026-12-12（用户裁决）：没下到的图按「原因是谁的」分三类，不能一刀切。
         #   实测 aocai 图床的过载保护会偶发返回 503（run 48873184845：19 张，三片同时中；
         #   12-11 18:00 档：5 张），这是源站的正常波动。用户原话：「如果只是偶尔一两张
@@ -1973,9 +2020,14 @@ def reconcile_images(
             elif kind == "recoverable" and not shard_error_is_transient(_err):
                 retryable_total += 1          # 图在源站、分片却没记源站故障 → 我方缺陷
             elif shard_error_is_transient(_err):
-                _info["kind"] = "transient"   # 源站瞬时故障 → 交下一档 / 没有下一档的档位判失败
-                _info["shardError"] = _err[:80]
-                transient_total += 1
+                if _info.get("refused"):
+                    # 安全边界拒证（根本没向源站发出求证请求）→ 不能凭分片旧错误伪装成「源站波动」，
+                    # 如实归入无法确认（unknown_total 口径不变，非末档也不再静默放过）。
+                    unknown_total += 1
+                else:
+                    _info["kind"] = "transient"   # 源站瞬时故障 → 交下一档 / 没有下一档的档位判失败
+                    _info["shardError"] = _err[:80]
+                    transient_total += 1
             elif kind == "unavailable":
                 unavailable_total += 1        # 源站 5xx，但分片没记源站故障 → 判失败
             else:
